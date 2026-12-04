@@ -1,0 +1,98 @@
+{
+  "@@locale": "zh",
+  "appTitle": "AlphaGBA",
+  "libraryTitle": "游戏库",
+  "importRom": "导入 ROM",
+  "noGamesTitle": "暂无游戏",
+  "noGamesSubtitle": "点击右下角 + 导入 .gba、.gbc、.gb 或 .zip 游戏文件。",
+  "filterAll": "全部",
+  "filterGba": "GBA",
+  "filterGbc": "GBC",
+  "filterGb": "GB",
+  "searchHint": "搜索游戏...",
+  "recentlyPlayed": "最近游玩",
+  "allGames": "全部游戏",
+  "deleteGame": "从游戏库移除",
+  "deleteGameConfirm": "确定将「{name}」从游戏库移除吗？游戏存档文件将保留。",
+  "@deleteGameConfirm": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "cancel": "取消",
+  "confirm": "确定",
+  "settingsTitle": "设置",
+  "language": "语言",
+  "languageSystem": "跟随系统",
+  "languageEn": "English",
+  "languageZh": "简体中文",
+  "controllerSkin": "虚拟按键皮肤",
+  "skinClassicIndigo": "经典靛蓝",
+  "skinGlacier": "冰川透紫",
+  "skinFlameRed": "烈焰红",
+  "skinCharcoal": "曜石黑",
+  "skinRetroDmg": "复古灰绿",
+  "fastForwardSpeed": "快进倍速",
+  "speedMultiplier": "{speed}x 倍速",
+  "@speedMultiplier": {
+    "placeholders": {
+      "speed": {
+        "type": "String"
+      }
+    }
+  },
+  "audioMuted": "静音",
+  "audioVolume": "音量",
+  "hapticFeedback": "按键震动反馈",
+  "showFps": "显示帧率与倍速",
+  "pixelFilter": "像素点对点锐利缩放",
+  "saveStates": "即时存档",
+  "saveSlot": "存档位 {slot}",
+  "@saveSlot": {
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
+  "quickSave": "快速存档",
+  "quickLoad": "快速读档",
+  "saveSuccess": "已保存到存档位 {slot}",
+  "@saveSuccess": {
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
+  "loadSuccess": "已读取存档位 {slot}",
+  "@loadSuccess": {
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
+  "emptySlot": "空",
+  "cheatsTitle": "金手指",
+  "addCheat": "添加金手指",
+  "cheatName": "金手指名称",
+  "cheatCode": "金手指代码 (GameShark / ActionReplay / GameGenie)",
+  "noCheats": "当前游戏暂无金手指。",
+  "pause": "暂停",
+  "resume": "继续",
+  "reset": "重置",
+  "exitGame": "退出游戏",
+  "romLoadFailed": "ROM 文件加载失败。",
+  "romImported": "已导入 {count} 个游戏。",
+  "@romImported": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "autoSaved": "已自动保存卡带存档"
+}

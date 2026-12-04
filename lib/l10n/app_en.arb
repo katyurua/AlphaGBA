@@ -1,0 +1,98 @@
+{
+  "@@locale": "en",
+  "appTitle": "AlphaGBA",
+  "libraryTitle": "Game Library",
+  "importRom": "Import ROM",
+  "noGamesTitle": "No Games Yet",
+  "noGamesSubtitle": "Tap + to import .gba, .gbc, .gb, or .zip ROM files.",
+  "filterAll": "All",
+  "filterGba": "GBA",
+  "filterGbc": "GBC",
+  "filterGb": "GB",
+  "searchHint": "Search games...",
+  "recentlyPlayed": "Recently Played",
+  "allGames": "All Games",
+  "deleteGame": "Remove from Library",
+  "deleteGameConfirm": "Remove \"{name}\" from library? Save files will be kept.",
+  "@deleteGameConfirm": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "cancel": "Cancel",
+  "confirm": "Confirm",
+  "settingsTitle": "Settings",
+  "language": "Language",
+  "languageSystem": "Follow System",
+  "languageEn": "English",
+  "languageZh": "简体中文",
+  "controllerSkin": "Controller Skin",
+  "skinClassicIndigo": "Classic Indigo",
+  "skinGlacier": "Glacier Clear",
+  "skinFlameRed": "Flame Red",
+  "skinCharcoal": "Charcoal Dark",
+  "skinRetroDmg": "Retro DMG",
+  "fastForwardSpeed": "Fast-Forward Speed",
+  "speedMultiplier": "{speed}x Speed",
+  "@speedMultiplier": {
+    "placeholders": {
+      "speed": {
+        "type": "String"
+      }
+    }
+  },
+  "audioMuted": "Mute Audio",
+  "audioVolume": "Audio Volume",
+  "hapticFeedback": "Haptic Feedback",
+  "showFps": "Show FPS & Speed",
+  "pixelFilter": "Crisp Pixel Scaling",
+  "saveStates": "Save States",
+  "saveSlot": "Slot {slot}",
+  "@saveSlot": {
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
+  "quickSave": "Quick Save",
+  "quickLoad": "Quick Load",
+  "saveSuccess": "Saved to Slot {slot}",
+  "@saveSuccess": {
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
+  "loadSuccess": "Loaded from Slot {slot}",
+  "@loadSuccess": {
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
+  "emptySlot": "Empty",
+  "cheatsTitle": "Cheats",
+  "addCheat": "Add Cheat",
+  "cheatName": "Cheat Name",
+  "cheatCode": "Cheat Code (GameShark / ActionReplay / GameGenie)",
+  "noCheats": "No cheats added for this game.",
+  "pause": "Pause",
+  "resume": "Resume",
+  "reset": "Reset",
+  "exitGame": "Exit Game",
+  "romLoadFailed": "Failed to load ROM file.",
+  "romImported": "Imported {count} game(s).",
+  "@romImported": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "autoSaved": "Auto-saved battery RAM"
+}

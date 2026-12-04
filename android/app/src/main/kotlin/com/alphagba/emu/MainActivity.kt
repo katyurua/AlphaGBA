@@ -1,0 +1,216 @@
+package com.alphagba.emu
+
+import android.os.Handler
+import android.os.Looper
+import android.view.Surface
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.view.TextureRegistry
+
+class MainActivity : FlutterActivity() {
+    companion object {
+        init {
+            System.loadLibrary("mgba")
+            System.loadLibrary("alphagba_native")
+        }
+    }
+
+    private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
+    private var metricsSink: EventChannel.EventSink? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var metricsRunnable: Runnable? = null
+
+    private external fun nativeInit()
+    private external fun nativeSetSurface(surface: Surface?, width: Int, height: Int)
+    private external fun nativeLoadRom(romPath: String, saveDir: String): IntArray
+    private external fun nativeStartLoop()
+    private external fun nativePause()
+    private external fun nativeResume()
+    private external fun nativeReset()
+    private external fun nativeUnload()
+    private external fun nativeSetSpeed(speed: Double)
+    private external fun nativeSetKeys(mask: Int)
+    private external fun nativeSaveState(slot: Int): Boolean
+    private external fun nativeLoadState(slot: Int): Boolean
+    private external fun nativeFlushBatterySave(): Boolean
+    private external fun nativeSetMuted(muted: Boolean)
+    private external fun nativeSetVolume(volume: Double)
+    private external fun nativeClearCheats()
+    private external fun nativeAddCheat(name: String, code: String)
+    private external fun nativeGetMetrics(): DoubleArray
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.alphagba.emu/core")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "initialize" -> {
+                        nativeInit()
+                        result.success(null)
+                    }
+                    "createTexture" -> {
+                        val width = call.argument<Int>("width") ?: 240
+                        val height = call.argument<Int>("height") ?: 160
+                        surfaceProducer?.release()
+                        val producer = flutterEngine.renderer.createSurfaceProducer()
+                        producer.setSize(width, height)
+                        producer.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
+                            override fun onSurfaceAvailable() {
+                                nativeSetSurface(producer.surface, width, height)
+                            }
+
+                            override fun onSurfaceCleanup() {
+                                nativeSetSurface(null, 0, 0)
+                            }
+                        })
+                        surfaceProducer = producer
+                        nativeSetSurface(producer.surface, width, height)
+                        result.success(producer.id())
+                    }
+                    "resizeTexture" -> {
+                        val width = call.argument<Int>("width") ?: 240
+                        val height = call.argument<Int>("height") ?: 160
+                        surfaceProducer?.let { producer ->
+                            producer.setSize(width, height)
+                            nativeSetSurface(producer.surface, width, height)
+                        }
+                        result.success(null)
+                    }
+                    "disposeTexture" -> {
+                        nativeSetSurface(null, 0, 0)
+                        surfaceProducer?.release()
+                        surfaceProducer = null
+                        result.success(null)
+                    }
+                    "loadRom" -> {
+                        val romPath = call.argument<String>("romPath") ?: ""
+                        val saveDir = call.argument<String>("saveDir") ?: ""
+                        val res = nativeLoadRom(romPath, saveDir)
+                        val ok = res.isNotEmpty() && res[0] == 1
+                        val w = if (res.size >= 3) res[1] else 240
+                        val h = if (res.size >= 3) res[2] else 160
+                        result.success(mapOf("ok" to ok, "width" to w, "height" to h))
+                    }
+                    "startLoop" -> {
+                        nativeStartLoop()
+                        startMetricsTimer()
+                        result.success(null)
+                    }
+                    "pause" -> {
+                        nativePause()
+                        result.success(null)
+                    }
+                    "resume" -> {
+                        nativeResume()
+                        result.success(null)
+                    }
+                    "reset" -> {
+                        nativeReset()
+                        result.success(null)
+                    }
+                    "unload" -> {
+                        stopMetricsTimer()
+                        nativeUnload()
+                        result.success(null)
+                    }
+                    "setSpeedMultiplier" -> {
+                        val speed = call.argument<Double>("speed") ?: 1.0
+                        nativeSetSpeed(speed)
+                        result.success(null)
+                    }
+                    "setKeys" -> {
+                        val mask = call.argument<Int>("mask") ?: 0
+                        nativeSetKeys(mask)
+                        result.success(null)
+                    }
+                    "saveState" -> {
+                        val slot = call.argument<Int>("slot") ?: 1
+                        result.success(nativeSaveState(slot))
+                    }
+                    "loadState" -> {
+                        val slot = call.argument<Int>("slot") ?: 1
+                        result.success(nativeLoadState(slot))
+                    }
+                    "flushBatterySave" -> {
+                        result.success(nativeFlushBatterySave())
+                    }
+                    "setMuted" -> {
+                        val muted = call.argument<Boolean>("muted") ?: false
+                        nativeSetMuted(muted)
+                        result.success(null)
+                    }
+                    "setVolume" -> {
+                        val vol = call.argument<Double>("volume") ?: 1.0
+                        nativeSetVolume(vol)
+                        result.success(null)
+                    }
+                    "clearCheats" -> {
+                        nativeClearCheats()
+                        result.success(null)
+                    }
+                    "applyCheats" -> {
+                        nativeClearCheats()
+                        val list = call.argument<List<Map<String, Any>>>("cheats") ?: emptyList()
+                        for (item in list) {
+                            val name = item["name"] as? String ?: "Cheat"
+                            val code = item["code"] as? String ?: ""
+                            if (code.isNotEmpty()) {
+                                nativeAddCheat(name, code)
+                            }
+                        }
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "com.alphagba.emu/metrics")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    metricsSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    metricsSink = null
+                }
+            })
+    }
+
+    private fun startMetricsTimer() {
+        stopMetricsTimer()
+        val r = object : Runnable {
+            override fun run() {
+                val m = nativeGetMetrics()
+                if (m.size >= 4) {
+                    metricsSink?.success(
+                        mapOf(
+                            "fps" to m[0],
+                            "speed" to m[1],
+                            "width" to m[2].toInt(),
+                            "height" to m[3].toInt()
+                        )
+                    )
+                }
+                mainHandler.postDelayed(this, 500)
+            }
+        }
+        metricsRunnable = r
+        mainHandler.postDelayed(r, 500)
+    }
+
+    private fun stopMetricsTimer() {
+        metricsRunnable?.let { mainHandler.removeCallbacks(it) }
+        metricsRunnable = null
+    }
+
+    override fun onDestroy() {
+        stopMetricsTimer()
+        nativeSetSurface(null, 0, 0)
+        surfaceProducer?.release()
+        surfaceProducer = null
+        super.onDestroy()
+    }
+}

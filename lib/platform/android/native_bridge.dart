@@ -1,0 +1,38 @@
+import 'dart:ffi';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+
+typedef _NativeSetKeysC = Void Function(Uint16 mask);
+typedef _NativeSetKeysDart = void Function(int mask);
+
+/// 负责与 Android 原生层（Kotlin SurfaceProducer + C++ NDK libalphagba_native.so）通信。
+/// 仅在 lib/platform/android/ 内部使用，对上层 UI 完全透明。
+class NativeBridge {
+  static const MethodChannel methodChannel = MethodChannel('com.alphagba.emu/core');
+  static const EventChannel metricsChannel =
+      EventChannel('com.alphagba.emu/metrics');
+
+  _NativeSetKeysDart? _ffiSetKeys;
+
+  void initFfi() {
+    if (_ffiSetKeys != null || !Platform.isAndroid) return;
+    try {
+      final lib = DynamicLibrary.open('libalphagba_native.so');
+      _ffiSetKeys =
+          lib.lookupFunction<_NativeSetKeysC, _NativeSetKeysDart>('alphagba_set_keys');
+    } catch (_) {
+      // Fallback to MethodChannel if FFI symbol is unavailable in unit tests
+      _ffiSetKeys = null;
+    }
+  }
+
+  void setKeysFast(int mask) {
+    final fn = _ffiSetKeys;
+    if (fn != null) {
+      fn(mask);
+    } else {
+      methodChannel.invokeMethod<void>('setKeys', {'mask': mask});
+    }
+  }
+}
