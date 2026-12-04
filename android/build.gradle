@@ -9,6 +9,23 @@ rootProject.buildDir = "../build"
 subprojects {
     project.buildDir = "${rootProject.buildDir}/${project.name}"
 }
+
+subprojects { proj ->
+    def bumpCompileSdk = {
+        if (proj.name != "app" && proj.hasProperty("android")) {
+            def androidExt = proj.extensions.findByName("android")
+            if (androidExt != null && androidExt.hasProperty("compileSdkVersion")) {
+                androidExt.compileSdkVersion(36)
+            }
+        }
+    }
+    if (proj.state.executed) {
+        bumpCompileSdk()
+    } else {
+        proj.afterEvaluate { bumpCompileSdk() }
+    }
+}
+
 subprojects {
     project.evaluationDependsOn(":app")
 }
