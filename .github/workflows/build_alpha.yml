@@ -1,0 +1,78 @@
+name: Build and Release GoGBA Alpha
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-alpha:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 26.3.11579264 & CMake 3.22.1
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "ndk;26.3.11579264" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Fetch mGBA core source
+        run: |
+          mkdir -p android/app/src/main/cpp/third_party
+          if [ ! -d "android/app/src/main/cpp/third_party/mgba" ]; then
+            git clone --depth 1 --branch 0.10.3 https://github.com/mgba-emu/mgba.git android/app/src/main/cpp/third_party/mgba
+          fi
+
+      - name: Install Dart dependencies & generate l10n
+        run: |
+          flutter pub get
+          flutter gen-l10n
+
+      - name: Run Flutter analyzer & unit tests
+        run: |
+          flutter analyze --no-fatal-infos
+          flutter test
+
+      - name: Build Android Release APKs
+        run: |
+          flutter build apk --release --split-per-abi
+
+      - name: Prepare timestamped Alpha APKs
+        run: |
+          TIMESTAMP=$(TZ='Asia/Shanghai' date +'%Y%m%d_%H%M')
+          echo "TIMESTAMP=$TIMESTAMP" >> "$GITHUB_ENV"
+          mkdir -p release_apks
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "release_apks/GoGBA-alpha-${TIMESTAMP}-arm64-v8a.apk"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "release_apks/GoGBA-alpha-${TIMESTAMP}-armeabi-v7a.apk"
+          ls -lh release_apks/
+
+      - name: Publish Alpha Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: alpha-${{ env.TIMESTAMP }}
+          name: GoGBA Alpha ${{ env.TIMESTAMP }}
+          prerelease: true
+          generate_release_notes: true
+          files: |
+            release_apks/*.apk
