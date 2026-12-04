@@ -41,6 +41,15 @@ endif()
 
 add_subdirectory("${MGBA_DIR}" mgba_build EXCLUDE_FROM_ALL)
 
+# 关键修复：清除 VERSION / SOVERSION，避免生成 libmgba.so.0.10 导致 Android APK 打包漏掉软链接而在启动时 dlopen 闪退
+if(TARGET mgba)
+    set_target_properties(mgba PROPERTIES
+        VERSION ""
+        SOVERSION ""
+        NO_SONAME ON
+    )
+endif()
+
 add_library(alphagba_native SHARED
     alphagba_core.cpp
 )
