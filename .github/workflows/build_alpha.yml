@@ -1,4 +1,4 @@
-name: Build and Release GoGBA Alpha
+name: Build and Release AlphaGBA
 
 on:
   push:
@@ -29,13 +29,11 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Set up Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android NDK 26.3.11579264 & CMake 3.22.1
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "ndk;26.3.11579264" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+          SDK_MANAGER="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDK_MANAGER" "platform-tools" "ndk;26.3.11579264" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Fetch mGBA core source
         run: |
@@ -63,15 +61,15 @@ jobs:
           TIMESTAMP=$(TZ='Asia/Shanghai' date +'%Y%m%d_%H%M')
           echo "TIMESTAMP=$TIMESTAMP" >> "$GITHUB_ENV"
           mkdir -p release_apks
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "release_apks/GoGBA-alpha-${TIMESTAMP}-arm64-v8a.apk"
-          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "release_apks/GoGBA-alpha-${TIMESTAMP}-armeabi-v7a.apk"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "release_apks/AlphaGBA-alpha-${TIMESTAMP}-arm64-v8a.apk"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "release_apks/AlphaGBA-alpha-${TIMESTAMP}-armeabi-v7a.apk"
           ls -lh release_apks/
 
       - name: Publish Alpha Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: alpha-${{ env.TIMESTAMP }}
-          name: GoGBA Alpha ${{ env.TIMESTAMP }}
+          name: AlphaGBA Alpha ${{ env.TIMESTAMP }}
           prerelease: true
           generate_release_notes: true
           files: |
