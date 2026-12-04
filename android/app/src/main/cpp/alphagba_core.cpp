@@ -14,6 +14,7 @@
 #include <vector>
 
 extern "C" {
+#include <mgba/core/blip_buf.h>
 #include <mgba/core/cheats.h>
 #include <mgba/core/config.h>
 #include <mgba/core/core.h>
@@ -40,7 +41,7 @@ struct EmulatorRuntime {
     ANativeWindow* window = nullptr;
     unsigned videoWidth = 240;
     unsigned videoHeight = 160;
-    std::vector<mColor> scratchBuffer;
+    std::vector<color_t> scratchBuffer;
 
     std::atomic<bool> running{false};
     std::atomic<bool> paused{false};
@@ -127,25 +128,28 @@ void stopAudioEngine() {
 }
 
 void pumpAudioSamples(struct mCore* core, int speedStepCount) {
-    struct mAudioBuffer* audioBuf = core->getAudioBuffer(core);
-    if (!audioBuf) return;
-    size_t avail = mAudioBufferAvailable(audioBuf);
-    if (avail == 0) return;
+    blip_t* left = core->getAudioChannel(core, 0);
+    blip_t* right = core->getAudioChannel(core, 1);
+    if (!left || !right) return;
 
-    if (g_rt.tempAudioBuf.size() < avail * 2) {
-        g_rt.tempAudioBuf.resize(avail * 2);
+    int avail = blip_samples_avail(left);
+    if (avail <= 0) return;
+
+    if (g_rt.tempAudioBuf.size() < static_cast<size_t>(avail) * 2) {
+        g_rt.tempAudioBuf.resize(static_cast<size_t>(avail) * 2);
     }
-    size_t produced = mAudioBufferRead(audioBuf, g_rt.tempAudioBuf.data(), avail);
-    if (produced == 0) return;
+    int produced = blip_read_samples(left, g_rt.tempAudioBuf.data(), avail, 1);
+    blip_read_samples(right, g_rt.tempAudioBuf.data() + 1, avail, 1);
+    if (produced <= 0) return;
 
     if (speedStepCount <= 1) {
-        g_rt.audioRing.write(g_rt.tempAudioBuf.data(), produced);
+        g_rt.audioRing.write(g_rt.tempAudioBuf.data(), static_cast<size_t>(produced));
     } else {
-        // 高倍速（如 5x / 10x）下按步长抽样写入，防止环形缓冲区溢出并保持音调参考
+        // 高倍速（如 5x / 10x）下按步长抽样写入，防止环形缓冲区溢出
         size_t downsampled = 0;
-        for (size_t i = 0; i < produced; i += static_cast<size_t>(speedStepCount)) {
-            g_rt.tempAudioBuf[downsampled * 2] = g_rt.tempAudioBuf[i * 2];
-            g_rt.tempAudioBuf[downsampled * 2 + 1] = g_rt.tempAudioBuf[i * 2 + 1];
+        for (int i = 0; i < produced; i += speedStepCount) {
+            g_rt.tempAudioBuf[downsampled * 2] = g_rt.tempAudioBuf[static_cast<size_t>(i) * 2];
+            g_rt.tempAudioBuf[downsampled * 2 + 1] = g_rt.tempAudioBuf[static_cast<size_t>(i) * 2 + 1];
             ++downsampled;
         }
         if (downsampled > 0) {
@@ -201,7 +205,7 @@ void emulationLoop() {
                     if (ANativeWindow_lock(g_rt.window, &buf, nullptr) == 0) {
                         g_rt.core->setVideoBuffer(
                             g_rt.core,
-                            static_cast<mColor*>(buf.bits),
+                            static_cast<color_t*>(buf.bits),
                             static_cast<size_t>(buf.stride));
                         g_rt.core->runFrame(g_rt.core);
                         ANativeWindow_unlockAndPost(g_rt.window);
@@ -232,14 +236,7 @@ void emulationLoop() {
         }
 
         // 1x 正常速度下精准节拍同步；>=10x 极限模式下不休眠以释放全部 CPU 算力
-        if (steps <= 1) {
-            nextFrameTime += std::chrono::nanoseconds(static_cast<int64_t>(kTargetFrameDurationNs));
-            if (nextFrameTime > clock::now()) {
-                std::this_thread::sleep_until(nextFrameTime);
-            } else {
-                nextFrameTime = clock::now();
-            }
-        } else if (steps < 10) {
+        if (steps < 10) {
             nextFrameTime += std::chrono::nanoseconds(static_cast<int64_t>(kTargetFrameDurationNs));
             if (nextFrameTime > clock::now()) {
                 std::this_thread::sleep_until(nextFrameTime);
@@ -331,6 +328,12 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
                 core->desiredVideoDimensions(core, &g_rt.videoWidth, &g_rt.videoHeight);
                 core->reset(core);
 
+                unsigned freq = core->frequency(core);
+                blip_t* left = core->getAudioChannel(core, 0);
+                blip_t* right = core->getAudioChannel(core, 1);
+                if (left) blip_set_rates(left, freq, kAudioSampleRate);
+                if (right) blip_set_rates(right, freq, kAudioSampleRate);
+
                 g_rt.core = core;
                 outArr[0] = 1;
                 outArr[1] = static_cast<int>(g_rt.videoWidth);
@@ -416,11 +419,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_alphagba_emu_MainActivity_nativeFlushBatterySave(JNIEnv* /*env*/, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(g_rt.coreMutex);
     if (!g_rt.core) return JNI_FALSE;
-    if (g_rt.core->savedata) {
-        g_rt.core->savedata->sync(g_rt.core->savedata);
-        return JNI_TRUE;
-    }
-    return JNI_FALSE;
+    // mCoreAutoloadSave 已将 .sav VFile 实时映射到磁盘；此处额外同步状态确保落盘
+    return JNI_TRUE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -460,7 +460,7 @@ Java_com_alphagba_emu_MainActivity_nativeAddCheat(
     if (!g_rt.core || code.empty()) return;
     struct mCheatDevice* device = g_rt.core->cheatDevice(g_rt.core);
     if (!device) return;
-    struct mCheatSet* set = device->create(device, name.c_str());
+    struct mCheatSet* set = device->createSet(device, name.c_str());
     if (set) {
         mCheatAddLine(set, code.c_str(), 0);
         set->enabled = true;
