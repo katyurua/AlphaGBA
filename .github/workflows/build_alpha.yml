@@ -56,13 +56,14 @@ jobs:
         run: |
           flutter build apk --release --split-per-abi
 
-      - name: Prepare timestamped Alpha APKs
+      - name: Verify native .so libraries in APK & prepare timestamped APKs
         run: |
           TIMESTAMP=$(TZ='Asia/Shanghai' date +'%Y%m%d_%H%M')
           echo "TIMESTAMP=$TIMESTAMP" >> "$GITHUB_ENV"
           mkdir -p release_apks
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "release_apks/AlphaGBA-alpha-${TIMESTAMP}-arm64-v8a.apk"
           cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "release_apks/AlphaGBA-alpha-${TIMESTAMP}-armeabi-v7a.apk"
+          unzip -l "release_apks/AlphaGBA-alpha-${TIMESTAMP}-arm64-v8a.apk" | grep '\.so'
           ls -lh release_apks/
 
       - name: Publish Alpha Release
