@@ -193,5 +193,28 @@
         "type": "String"
       }
     }
-  }
+  },
+  "sortTitle": "Sort Games",
+  "sortByAdded": "Date Added",
+  "sortByLastPlayed": "Last Played",
+  "sortByName": "Name",
+  "sortByPlatform": "Platform",
+  "sortDescending": "Descending",
+  "sortAscending": "Ascending",
+  "screenOrientation": "Game Screen Orientation",
+  "orientationPortrait": "Portrait (Default)",
+  "orientationLandscape": "Landscape",
+  "orientationSystem": "Follow System",
+  "frameskipAuto": "Auto (Target 60 FPS)",
+  "skinOledBlack": "OLED Pure Black",
+  "skinArcticWhite": "GBA Arctic White",
+  "skinFuchsia": "GBA Fuchsia",
+  "skinOrangeSpice": "GBA Spice Orange",
+  "skinPlatinumSilver": "GBA SP Platinum",
+  "skinCobaltBlue": "GBA SP Cobalt Blue",
+  "skinOnyxBlack": "GBA SP Onyx Black",
+  "skinPearlBlue": "GBA SP Pearl Blue",
+  "skinPearlPink": "GBA SP Pearl Pink",
+  "skinNesClassic": "GBA SP NES / Famicom",
+  "skinPikachuYellow": "GBA SP Pikachu"
 }

@@ -140,6 +140,7 @@ struct EmulatorRuntime {
     std::atomic<bool> paused{false};
     std::atomic<uint16_t> keyMask{0};
     std::atomic<double> speedMultiplier{1.0};
+    std::atomic<int> frameskipMode{0}; // -1=auto, 0=off, 1..4=manual
 
     CoreOptions options;
     std::atomic<bool> audioMuted{false};
@@ -409,7 +410,11 @@ void emulationLoop() {
         }
 
         const double speed = g_rt.speedMultiplier.load(std::memory_order_relaxed);
-        const int steps = speed >= 1.5 ? static_cast<int>(std::round(speed)) : 1;
+        const int fsMode = g_rt.frameskipMode.load(std::memory_order_relaxed);
+        int steps = speed >= 1.5 ? static_cast<int>(std::round(speed)) : 1;
+        if (steps == 1 && fsMode > 0) {
+            steps = fsMode + 1;
+        }
 
         {
             std::lock_guard<std::mutex> lock(g_rt.coreMutex);
@@ -540,12 +545,47 @@ void emulationLoop() {
             lastLoopLogTime = now;
         }
 
-        // 所有倍速均按目标帧率精准节拍同步（X8=478FPS, X16=956FPS），防止 CPU 空转过热
-        nextFrameTime += std::chrono::nanoseconds(static_cast<int64_t>(kTargetFrameDurationNs));
-        if (nextFrameTime > clock::now()) {
-            std::this_thread::sleep_until(nextFrameTime);
+        // 自动跳帧（目标稳定 60 FPS）：仅在 1x 常速且落后于目标节拍时，跳过表面提交以追帧
+        if (speed < 1.5 && fsMode < 0) {
+            const auto targetStepNs = std::chrono::nanoseconds(static_cast<int64_t>(kTargetFrameDurationNs));
+            nextFrameTime += targetStepNs;
+            int catchUp = 0;
+            while (clock::now() > nextFrameTime + std::chrono::milliseconds(2) &&
+                   catchUp < 3 &&
+                   g_rt.running.load(std::memory_order_acquire) &&
+                   !g_rt.paused.load(std::memory_order_acquire)) {
+                {
+                    std::lock_guard<std::mutex> lock(g_rt.coreMutex);
+                    if (!g_rt.core) break;
+                    if (g_rt.scratchBuffer.size() < static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight) {
+                        g_rt.scratchBuffer.resize(static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight);
+                    }
+                    g_rt.core->setKeys(g_rt.core, g_rt.keyMask.load(std::memory_order_relaxed));
+                    g_rt.core->setVideoBuffer(g_rt.core, g_rt.scratchBuffer.data(), g_rt.videoWidth);
+                    g_rt.core->runFrame(g_rt.core);
+                    pumpAudioSamples(g_rt.core, 1);
+                    ++emulatedFramesInWindow;
+                    ++totalFrames;
+                }
+                nextFrameTime += targetStepNs;
+                ++catchUp;
+            }
+            if (nextFrameTime > clock::now()) {
+                std::this_thread::sleep_until(nextFrameTime);
+            } else if (catchUp >= 3) {
+                nextFrameTime = clock::now();
+            }
         } else {
-            nextFrameTime = clock::now();
+            // 手动跳帧或倍速下的精准节拍同步
+            const int64_t batchNs = (speed < 1.5 && fsMode > 0)
+                ? static_cast<int64_t>(kTargetFrameDurationNs * steps)
+                : static_cast<int64_t>(kTargetFrameDurationNs);
+            nextFrameTime += std::chrono::nanoseconds(batchNs);
+            if (nextFrameTime > clock::now()) {
+                std::this_thread::sleep_until(nextFrameTime);
+            } else {
+                nextFrameTime = clock::now();
+            }
         }
     }
 
@@ -563,7 +603,7 @@ void applyOptionsToCoreLocked(struct mCore* core) {
     if (!core) return;
     const auto& opt = g_rt.options;
     mCoreConfigSetDefaultIntValue(&core->config, "interframeBlending", opt.interframeBlending ? 1 : 0);
-    mCoreConfigSetDefaultIntValue(&core->config, "frameskip", opt.frameskip);
+    mCoreConfigSetDefaultIntValue(&core->config, "frameskip", 0);
     mCoreConfigSetDefaultIntValue(&core->config, "skipBios", opt.skipBios ? 1 : 0);
     mCoreConfigSetDefaultValue(&core->config, "idleOptimization", opt.idleOptimization.c_str());
     mCoreConfigSetDefaultIntValue(&core->config, "allowOpposingDirections", opt.allowOpposingDirections ? 1 : 0);
@@ -992,6 +1032,7 @@ Java_com_alphagba_emu_MainActivity_nativeApplyCoreOptions(
         g_rt.muteDuringFastForward.store(g_rt.options.muteDuringFastForward, std::memory_order_relaxed);
         g_rt.activeSampleRate.store(audioSampleRate, std::memory_order_relaxed);
         g_rt.linearFilter.store(!g_rt.options.crispPixelFilter, std::memory_order_relaxed);
+        g_rt.frameskipMode.store(frameskip, std::memory_order_relaxed);
 
         if (g_rt.core) {
             applyOptionsToCoreLocked(g_rt.core);

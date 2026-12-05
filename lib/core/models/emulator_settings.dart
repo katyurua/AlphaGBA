@@ -1,9 +1,33 @@
 enum ControllerSkin {
   classicIndigo,
   glacier,
-  flameRed,
+  arcticWhite,
+  fuchsia,
+  orangeSpice,
   charcoal,
+  platinumSilver,
+  cobaltBlue,
+  flameRed,
+  onyxBlack,
+  pearlBlue,
+  pearlPink,
+  nesClassic,
+  pikachuYellow,
   retroDmg,
+  oledBlack,
+}
+
+enum LibrarySortField {
+  addedAt,
+  lastPlayedAt,
+  name,
+  platform,
+}
+
+enum ScreenOrientationMode {
+  portrait,
+  landscape,
+  system,
 }
 
 class ControlPlacement {
@@ -47,6 +71,9 @@ class ControlPlacement {
 class EmulatorSettings {
   final String? localeCode; // null = system, 'en', 'zh'
   final ControllerSkin skin;
+  final ScreenOrientationMode orientationMode;
+  final LibrarySortField sortField;
+  final bool sortDescending;
   final double fastForwardSpeed; // default speed preset
   final bool audioMuted;
   final double audioVolume; // 0.0 - 1.0
@@ -62,7 +89,7 @@ class EmulatorSettings {
 
   // mGBA 核心级设置
   final bool interframeBlending;
-  final int frameskip; // 0..4
+  final int frameskip; // -1 = Auto (60fps), 0 = Off, 1..4 = Manual
   final bool skipBios;
   final String idleOptimization; // 'detect', 'remove', 'ignore'
   final bool allowOpposingDirections;
@@ -74,6 +101,9 @@ class EmulatorSettings {
   const EmulatorSettings({
     this.localeCode,
     this.skin = ControllerSkin.classicIndigo,
+    this.orientationMode = ScreenOrientationMode.portrait,
+    this.sortField = LibrarySortField.addedAt,
+    this.sortDescending = true,
     this.fastForwardSpeed = 4.0,
     this.audioMuted = false,
     this.audioVolume = 1.0,
@@ -104,6 +134,9 @@ class EmulatorSettings {
     String? localeCode,
     bool clearLocale = false,
     ControllerSkin? skin,
+    ScreenOrientationMode? orientationMode,
+    LibrarySortField? sortField,
+    bool? sortDescending,
     double? fastForwardSpeed,
     bool? audioMuted,
     double? audioVolume,
@@ -129,6 +162,9 @@ class EmulatorSettings {
     return EmulatorSettings(
       localeCode: clearLocale ? null : (localeCode ?? this.localeCode),
       skin: skin ?? this.skin,
+      orientationMode: orientationMode ?? this.orientationMode,
+      sortField: sortField ?? this.sortField,
+      sortDescending: sortDescending ?? this.sortDescending,
       fastForwardSpeed: fastForwardSpeed ?? this.fastForwardSpeed,
       audioMuted: audioMuted ?? this.audioMuted,
       audioVolume: audioVolume ?? this.audioVolume,
@@ -173,6 +209,9 @@ class EmulatorSettings {
   Map<String, dynamic> toJson() => {
         'localeCode': localeCode,
         'skin': skin.name,
+        'orientationMode': orientationMode.name,
+        'sortField': sortField.name,
+        'sortDescending': sortDescending,
         'fastForwardSpeed': fastForwardSpeed,
         'audioMuted': audioMuted,
         'audioVolume': audioVolume,
@@ -212,6 +251,15 @@ class EmulatorSettings {
         (s) => s.name == json['skin'],
         orElse: () => ControllerSkin.classicIndigo,
       ),
+      orientationMode: ScreenOrientationMode.values.firstWhere(
+        (m) => m.name == json['orientationMode'],
+        orElse: () => ScreenOrientationMode.portrait,
+      ),
+      sortField: LibrarySortField.values.firstWhere(
+        (f) => f.name == json['sortField'],
+        orElse: () => LibrarySortField.addedAt,
+      ),
+      sortDescending: json['sortDescending'] as bool? ?? true,
       fastForwardSpeed: (json['fastForwardSpeed'] as num?)?.toDouble() ?? 4.0,
       audioMuted: json['audioMuted'] as bool? ?? false,
       audioVolume: (json['audioVolume'] as num?)?.toDouble() ?? 1.0,

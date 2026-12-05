@@ -57,8 +57,29 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _applyOrientation();
     _startEmulator();
     _resetAutoSaveTimer();
+  }
+
+  Future<void> _applyOrientation() async {
+    final mode = widget.settingsService.notifier.value.orientationMode;
+    switch (mode) {
+      case ScreenOrientationMode.portrait:
+        await SystemChrome.setPreferredOrientations([
+          DeviceOrientation.portraitUp,
+        ]);
+        await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+      case ScreenOrientationMode.landscape:
+        await SystemChrome.setPreferredOrientations([
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]);
+        await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      case ScreenOrientationMode.system:
+        await SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+        await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
   }
 
   void _resetAutoSaveTimer() {
@@ -146,6 +167,8 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     }
     widget.engine.saveManager.flushBatterySave();
     widget.engine.controller.unload();
+    SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     _focusNode.dispose();
     super.dispose();
   }
@@ -643,6 +666,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
               ),
             );
             _resetAutoSaveTimer();
+            await _applyOrientation();
           },
           l10n: l10n,
         );
@@ -663,10 +687,21 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                             children: [
                               Flexible(
                                 child: Container(
-                                  padding: const EdgeInsets.all(6),
+                                  padding: const EdgeInsets.all(8),
                                   decoration: BoxDecoration(
                                     color: palette.bezelColor,
-                                    borderRadius: BorderRadius.circular(12),
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                      color: Colors.white.withValues(alpha: 0.12),
+                                      width: 1.2,
+                                    ),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: Colors.black.withValues(alpha: 0.52),
+                                        blurRadius: 18,
+                                        offset: const Offset(0, 8),
+                                      ),
+                                    ],
                                   ),
                                   child: screenWidget,
                                 ),
@@ -757,12 +792,50 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                           ),
                           child: Container(
                             margin: const EdgeInsets.fromLTRB(12, 4, 12, 6),
-                            padding: const EdgeInsets.all(8),
+                            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
                             decoration: BoxDecoration(
                               color: palette.bezelColor,
-                              borderRadius: BorderRadius.circular(14),
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.12),
+                                width: 1.2,
+                              ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.48),
+                                  blurRadius: 16,
+                                  offset: const Offset(0, 7),
+                                ),
+                              ],
                             ),
-                            child: Center(child: screenWidget),
+                            child: Stack(
+                              children: [
+                                Center(child: screenWidget),
+                                Positioned(
+                                  top: 2,
+                                  right: 2,
+                                  child: Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: _currentSpeed > 1.2
+                                          ? Colors.amberAccent
+                                          : Colors.greenAccent,
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: (_currentSpeed > 1.2
+                                                  ? Colors.amberAccent
+                                                  : Colors.greenAccent)
+                                              .withValues(alpha: 0.75),
+                                          blurRadius: 6,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                         Padding(
@@ -823,12 +896,19 @@ class _SpeedSelectorBar extends StatelessWidget {
       height: 36,
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.42),
+        color: Colors.black.withValues(alpha: 0.48),
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
-          color: Colors.white.withValues(alpha: 0.14),
+          color: Colors.white.withValues(alpha: 0.16),
           width: 1,
         ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.32),
+            blurRadius: 8,
+            offset: const Offset(0, 3),
+          ),
+        ],
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,

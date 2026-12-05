@@ -193,5 +193,28 @@
         "type": "String"
       }
     }
-  }
+  },
+  "sortTitle": "游戏排序",
+  "sortByAdded": "添加时间",
+  "sortByLastPlayed": "上次游玩时间",
+  "sortByName": "游戏名称",
+  "sortByPlatform": "游戏平台",
+  "sortDescending": "倒序",
+  "sortAscending": "正序",
+  "screenOrientation": "游戏画面方向",
+  "orientationPortrait": "竖屏（默认）",
+  "orientationLandscape": "横屏模式",
+  "orientationSystem": "跟随系统",
+  "frameskipAuto": "自动跳帧（稳定 60fps）",
+  "skinOledBlack": "OLED 纯黑",
+  "skinArcticWhite": "GBA 极地白",
+  "skinFuchsia": "GBA 透粉红",
+  "skinOrangeSpice": "GBA 活力橙",
+  "skinPlatinumSilver": "GBA SP 铂金银",
+  "skinCobaltBlue": "GBA SP 钴蓝",
+  "skinOnyxBlack": "GBA SP 玛瑙黑",
+  "skinPearlBlue": "GBA SP 珍珠蓝",
+  "skinPearlPink": "GBA SP 珍珠粉",
+  "skinNesClassic": "GBA SP 红白机限定",
+  "skinPikachuYellow": "GBA SP 皮卡丘限定"
 }

@@ -354,24 +354,38 @@ class _DPadState extends State<_DPad> {
                 width: armWidth,
                 height: widget.size,
                 decoration: BoxDecoration(
-                  color: widget.palette.dpadColor.withValues(alpha: 0.92),
-                  borderRadius: BorderRadius.circular(10),
+                  color: widget.palette.dpadColor.withValues(alpha: 0.94),
+                  borderRadius: BorderRadius.circular(11),
                   border: Border.all(
                     color: widget.palette.dpadAccent,
                     width: 2,
                   ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.38),
+                      blurRadius: 10,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
                 ),
               ),
               Container(
                 width: widget.size,
                 height: armWidth,
                 decoration: BoxDecoration(
-                  color: widget.palette.dpadColor.withValues(alpha: 0.92),
-                  borderRadius: BorderRadius.circular(10),
+                  color: widget.palette.dpadColor.withValues(alpha: 0.94),
+                  borderRadius: BorderRadius.circular(11),
                   border: Border.all(
                     color: widget.palette.dpadAccent,
                     width: 2,
                   ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.34),
+                      blurRadius: 10,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
                 ),
               ),
               Positioned(
@@ -752,8 +766,21 @@ class _ShoulderButtonState extends State<_ShoulderButton> {
           height: 36,
           decoration: BoxDecoration(
             color: widget.palette.shoulderColor
-                .withValues(alpha: _pressed ? 0.65 : 0.88),
+                .withValues(alpha: _pressed ? 0.65 : 0.92),
             borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: Colors.white.withValues(alpha: 0.18),
+              width: 1,
+            ),
+            boxShadow: _pressed
+                ? []
+                : [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.32),
+                      blurRadius: 7,
+                      offset: const Offset(0, 3),
+                    ),
+                  ],
           ),
           alignment: Alignment.center,
           child: Text(
@@ -810,8 +837,21 @@ class _MetaPillButtonState extends State<_MetaPillButton> {
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
           decoration: BoxDecoration(
             color: widget.palette.metaButtonColor
-                .withValues(alpha: _pressed ? 0.65 : 0.9),
+                .withValues(alpha: _pressed ? 0.65 : 0.92),
             borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: Colors.white.withValues(alpha: 0.16),
+              width: 1,
+            ),
+            boxShadow: _pressed
+                ? []
+                : [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.30),
+                      blurRadius: 6,
+                      offset: const Offset(0, 2),
+                    ),
+                  ],
           ),
           child: Text(
             widget.label,

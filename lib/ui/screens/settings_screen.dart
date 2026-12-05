@@ -24,12 +24,34 @@ class SettingsScreen extends StatelessWidget {
         return l10n.skinClassicIndigo;
       case ControllerSkin.glacier:
         return l10n.skinGlacier;
-      case ControllerSkin.flameRed:
-        return l10n.skinFlameRed;
+      case ControllerSkin.arcticWhite:
+        return l10n.skinArcticWhite;
+      case ControllerSkin.fuchsia:
+        return l10n.skinFuchsia;
+      case ControllerSkin.orangeSpice:
+        return l10n.skinOrangeSpice;
       case ControllerSkin.charcoal:
         return l10n.skinCharcoal;
+      case ControllerSkin.platinumSilver:
+        return l10n.skinPlatinumSilver;
+      case ControllerSkin.cobaltBlue:
+        return l10n.skinCobaltBlue;
+      case ControllerSkin.flameRed:
+        return l10n.skinFlameRed;
+      case ControllerSkin.onyxBlack:
+        return l10n.skinOnyxBlack;
+      case ControllerSkin.pearlBlue:
+        return l10n.skinPearlBlue;
+      case ControllerSkin.pearlPink:
+        return l10n.skinPearlPink;
+      case ControllerSkin.nesClassic:
+        return l10n.skinNesClassic;
+      case ControllerSkin.pikachuYellow:
+        return l10n.skinPikachuYellow;
       case ControllerSkin.retroDmg:
         return l10n.skinRetroDmg;
+      case ControllerSkin.oledBlack:
+        return l10n.skinOledBlack;
     }
   }
 
@@ -79,6 +101,34 @@ class SettingsScreen extends StatelessWidget {
                 ),
               ),
               ListTile(
+                leading: const Icon(Icons.screen_rotation_rounded),
+                title: Text(l10n.screenOrientation),
+                trailing: DropdownButton<ScreenOrientationMode>(
+                  value: settings.orientationMode,
+                  underline: const SizedBox.shrink(),
+                  items: [
+                    DropdownMenuItem(
+                      value: ScreenOrientationMode.portrait,
+                      child: Text(l10n.orientationPortrait),
+                    ),
+                    DropdownMenuItem(
+                      value: ScreenOrientationMode.landscape,
+                      child: Text(l10n.orientationLandscape),
+                    ),
+                    DropdownMenuItem(
+                      value: ScreenOrientationMode.system,
+                      child: Text(l10n.orientationSystem),
+                    ),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) {
+                      settingsService
+                          .update(settings.copyWith(orientationMode: v));
+                    }
+                  },
+                ),
+              ),
+              ListTile(
                 leading: const Icon(Icons.palette_rounded),
                 title: Text(l10n.controllerSkin),
                 subtitle: Text(_skinLabel(l10n, settings.skin)),
@@ -87,8 +137,8 @@ class SettingsScreen extends StatelessWidget {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
                 child: Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
+                  spacing: 8,
+                  runSpacing: 8,
                   children: ControllerSkin.values.map((skin) {
                     final pal = getSkinPalette(skin);
                     final selected = settings.skin == skin;
@@ -235,6 +285,8 @@ class SettingsScreen extends StatelessWidget {
                   value: settings.frameskip,
                   underline: const SizedBox.shrink(),
                   items: [
+                    DropdownMenuItem(
+                        value: -1, child: Text(l10n.frameskipAuto)),
                     DropdownMenuItem(value: 0, child: Text(l10n.frameskipOff)),
                     for (final f in [1, 2, 3, 4])
                       DropdownMenuItem(value: f, child: Text('$f')),
