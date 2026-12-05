@@ -129,6 +129,7 @@ struct EmulatorRuntime {
     std::string romBase;
     std::atomic<int> pendingThumbSlot{0};
     std::atomic<bool> loggedFirstAudio{false};
+    std::atomic<bool> loggedAudioDiag{false};
 
     std::atomic<bool> running{false};
     std::atomic<bool> paused{false};
@@ -279,13 +280,29 @@ void pumpAudioSamples(struct mCore* core, int speedStepCount) {
     if (!left || !right) return;
 
     int avail = blip_samples_avail(left);
-    if (avail <= 0) return;
+    if (avail <= 0) {
+        if (!g_rt.loggedAudioDiag.exchange(true, std::memory_order_relaxed)) {
+            LOGW("Audio diag: avail=%d left=%p right=%p vol=%d mute=%d",
+                 avail, left, right, core->opts.volume, core->opts.mute ? 1 : 0);
+        }
+        return;
+    }
 
     if (g_rt.tempAudioBuf.size() < static_cast<size_t>(avail) * 2) {
         g_rt.tempAudioBuf.resize(static_cast<size_t>(avail) * 2);
     }
     int produced = blip_read_samples(left, g_rt.tempAudioBuf.data(), avail, 1);
     blip_read_samples(right, g_rt.tempAudioBuf.data() + 1, avail, 1);
+    if (!g_rt.loggedAudioDiag.exchange(true, std::memory_order_relaxed)) {
+        int16_t p0 = 0;
+        for (int i = 0; i < produced * 2; ++i) {
+            int16_t v = g_rt.tempAudioBuf[i];
+            if (v < 0) v = static_cast<int16_t>(-v);
+            if (v > p0) p0 = v;
+        }
+        LOGI("Audio diag: avail=%d produced=%d peak=%d vol=%d mute=%d",
+             avail, produced, p0, core->opts.volume, core->opts.mute ? 1 : 0);
+    }
     if (produced <= 0) return;
 
     if (speedStepCount <= 1) {
@@ -539,9 +556,14 @@ void applyOptionsToCoreLocked(struct mCore* core) {
     mCoreLoadConfig(core);
     core->setAudioBufferSize(core, static_cast<size_t>(opt.audioBufferSize));
 
-    mCoreConfigSetDefaultIntValue(&core->config, "mute", 0);
-    mCoreConfigSetDefaultIntValue(&core->config, "volume", 0x100);
     const int32_t sr = g_rt.activeSampleRate.load(std::memory_order_relaxed);
+    mCoreConfigSetIntValue(&core->config, "mute", 0);
+    mCoreConfigSetIntValue(&core->config, "volume", 0x100);
+    mCoreConfigSetIntValue(&core->config, "audioBuffers", opt.audioBufferSize);
+    mCoreConfigSetIntValue(&core->config, "sampleRate", sr);
+    mCoreLoadConfig(core);
+    core->opts.mute = false;
+    core->opts.volume = 0x100;
     unsigned freq = core->frequency(core);
     if (freq > 0) {
         blip_t* left = core->getAudioChannel(core, 0);
@@ -642,6 +664,7 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
         const size_t dot = fname.find_last_of('.');
         g_rt.romBase = (dot == std::string::npos) ? fname : fname.substr(0, dot);
         g_rt.loggedFirstAudio.store(false, std::memory_order_relaxed);
+        g_rt.loggedAudioDiag.store(false, std::memory_order_relaxed);
     }
 
     int outArr[3] = {0, 240, 160};
@@ -691,7 +714,10 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
                     g_rt.videoHeight);
 
                 core->reset(core);
-                LOGI("Core reset complete");
+                core->opts.mute = false;
+                core->opts.volume = 0x100;
+                mCoreLoadConfig(core);
+                LOGI("Core reset complete (vol=%d mute=%d)", core->opts.volume, core->opts.mute ? 1 : 0);
 
                 unsigned freq = core->frequency(core);
                 blip_t* left = core->getAudioChannel(core, 0);
