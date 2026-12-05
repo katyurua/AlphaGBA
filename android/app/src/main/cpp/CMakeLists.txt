@@ -61,8 +61,6 @@ target_link_libraries(alphagba_native PRIVATE
     mgba
     android
     aaudio
-    EGL
-    GLESv2
     log
     z
 )

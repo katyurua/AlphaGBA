@@ -1,5 +1,3 @@
-#include <EGL/egl.h>
-#include <GLES2/gl2.h>
 #include <aaudio/AAudio.h>
 #include <android/log.h>
 #include <android/native_window.h>
@@ -116,312 +114,15 @@ struct CoreOptions {
 };
 constexpr double kTargetFrameDurationNs = 1000000000.0 / 59.7275;
 
-const char* kVertexShaderSrc = R"(
-attribute vec2 aPos;
-attribute vec2 aTexCoord;
-varying vec2 vTexCoord;
-void main() {
-    gl_Position = vec4(aPos, 0.0, 1.0);
-    vTexCoord = aTexCoord;
-}
-)";
-
-// mGBA 32-bit color_t 在小端内存中为 [R, G, B, 0x00]，alpha 为 0。
-// 在片元着色器中强制将 alpha 设为 1.0，避免 Impeller/RGBA_8888 合成时全透明黑屏。
-const char* kFragmentShaderSrc = R"(
-precision mediump float;
-varying vec2 vTexCoord;
-uniform sampler2D uTexture;
-void main() {
-    vec4 c = texture2D(uTexture, vTexCoord);
-    gl_FragColor = vec4(c.rgb, 1.0);
-}
-)";
-
-GLuint compileShader(GLenum type, const char* src) {
-    GLuint shader = glCreateShader(type);
-    if (!shader) return 0;
-    glShaderSource(shader, 1, &src, nullptr);
-    glCompileShader(shader);
-    GLint compiled = 0;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
-    if (!compiled) {
-        char info[512];
-        glGetShaderInfoLog(shader, sizeof(info), nullptr, info);
-        LOGE("Shader compile failed: %s", info);
-        glDeleteShader(shader);
-        return 0;
-    }
-    return shader;
-}
-
-struct GlRenderer {
-    EGLDisplay display = EGL_NO_DISPLAY;
-    EGLConfig config = nullptr;
-    EGLContext context = EGL_NO_CONTEXT;
-    EGLSurface surface = EGL_NO_SURFACE;
-    ANativeWindow* boundWindow = nullptr;
-
-    GLuint program = 0;
-    GLuint texture = 0;
-    GLint posLoc = -1;
-    GLint texLoc = -1;
-    GLint samplerLoc = -1;
-    unsigned texWidth = 0;
-    unsigned texHeight = 0;
-    bool linearFilter = false;
-
-    bool initDisplayAndContext() {
-        if (display != EGL_NO_DISPLAY && context != EGL_NO_CONTEXT) {
-            return true;
-        }
-        display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-        if (display == EGL_NO_DISPLAY) {
-            LOGE("eglGetDisplay failed");
-            return false;
-        }
-        EGLint major = 0;
-        EGLint minor = 0;
-        if (!eglInitialize(display, &major, &minor)) {
-            LOGE("eglInitialize failed: 0x%x", eglGetError());
-            display = EGL_NO_DISPLAY;
-            return false;
-        }
-        const EGLint configAttribs[] = {
-            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-            EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-            EGL_RED_SIZE, 8,
-            EGL_GREEN_SIZE, 8,
-            EGL_BLUE_SIZE, 8,
-            EGL_ALPHA_SIZE, 8,
-            EGL_NONE,
-        };
-        EGLint numConfigs = 0;
-        if (!eglChooseConfig(display, configAttribs, &config, 1, &numConfigs) || numConfigs < 1) {
-            LOGE("eglChooseConfig failed: 0x%x", eglGetError());
-            eglTerminate(display);
-            display = EGL_NO_DISPLAY;
-            return false;
-        }
-        const EGLint contextAttribs[] = {
-            EGL_CONTEXT_CLIENT_VERSION, 2,
-            EGL_NONE,
-        };
-        context = eglCreateContext(display, config, EGL_NO_CONTEXT, contextAttribs);
-        if (context == EGL_NO_CONTEXT) {
-            LOGE("eglCreateContext failed: 0x%x", eglGetError());
-            eglTerminate(display);
-            display = EGL_NO_DISPLAY;
-            return false;
-        }
-        LOGI("EGL initialized (%d.%d)", major, minor);
-        return true;
-    }
-
-    bool initGlObjects() {
-        if (program != 0 && texture != 0) return true;
-
-        GLuint vs = compileShader(GL_VERTEX_SHADER, kVertexShaderSrc);
-        GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFragmentShaderSrc);
-        if (!vs || !fs) {
-            if (vs) glDeleteShader(vs);
-            if (fs) glDeleteShader(fs);
-            return false;
-        }
-
-        program = glCreateProgram();
-        glAttachShader(program, vs);
-        glAttachShader(program, fs);
-        glLinkProgram(program);
-        glDeleteShader(vs);
-        glDeleteShader(fs);
-
-        GLint linked = 0;
-        glGetProgramiv(program, GL_LINK_STATUS, &linked);
-        if (!linked) {
-            char info[512];
-            glGetProgramInfoLog(program, sizeof(info), nullptr, info);
-            LOGE("Program link failed: %s", info);
-            glDeleteProgram(program);
-            program = 0;
-            return false;
-        }
-
-        posLoc = glGetAttribLocation(program, "aPos");
-        texLoc = glGetAttribLocation(program, "aTexCoord");
-        samplerLoc = glGetUniformLocation(program, "uTexture");
-
-        glGenTextures(1, &texture);
-        glBindTexture(GL_TEXTURE_2D, texture);
-        // GLES2 非 2 的幂次纹理 (240x160 / 160x144) 必须使用 CLAMP_TO_EDGE 与非 mipmap 过滤
-        const GLint filter = linearFilter ? GL_LINEAR : GL_NEAREST;
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        texWidth = 0;
-        texHeight = 0;
-        return true;
-    }
-
-    void destroySurface() {
-        if (display != EGL_NO_DISPLAY && surface != EGL_NO_SURFACE) {
-            eglDestroySurface(display, surface);
-            surface = EGL_NO_SURFACE;
-        }
-        boundWindow = nullptr;
-    }
-
-    void destroyAll() {
-        if (display != EGL_NO_DISPLAY) {
-            if (context != EGL_NO_CONTEXT && surface != EGL_NO_SURFACE) {
-                eglMakeCurrent(display, surface, surface, context);
-            }
-            if (texture != 0) {
-                glDeleteTextures(1, &texture);
-                texture = 0;
-            }
-            if (program != 0) {
-                glDeleteProgram(program);
-                program = 0;
-            }
-            eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-            destroySurface();
-            if (context != EGL_NO_CONTEXT) {
-                eglDestroyContext(display, context);
-                context = EGL_NO_CONTEXT;
-            }
-            eglTerminate(display);
-            display = EGL_NO_DISPLAY;
-        }
-        texWidth = 0;
-        texHeight = 0;
-    }
-
-    bool render(ANativeWindow* window, const color_t* pixels, unsigned width, unsigned height, bool wantLinear) {
-        if (!window || !pixels || width == 0 || height == 0) {
-            destroySurface();
-            return false;
-        }
-        if (!initDisplayAndContext()) {
-            return false;
-        }
-        if (boundWindow != window || surface == EGL_NO_SURFACE) {
-            destroySurface();
-            surface = eglCreateWindowSurface(display, config, window, nullptr);
-            if (surface == EGL_NO_SURFACE) {
-                LOGE("eglCreateWindowSurface failed: 0x%x", eglGetError());
-                return false;
-            }
-            boundWindow = window;
-            LOGI("EGLWindowSurface created for %ux%u", width, height);
-        }
-
-        if (!eglMakeCurrent(display, surface, surface, context)) {
-            LOGE("eglMakeCurrent failed: 0x%x", eglGetError());
-            destroySurface();
-            return false;
-        }
-
-        if (!initGlObjects()) {
-            eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-            return false;
-        }
-
-        EGLint surfW = static_cast<EGLint>(width);
-        EGLint surfH = static_cast<EGLint>(height);
-        eglQuerySurface(display, surface, EGL_WIDTH, &surfW);
-        eglQuerySurface(display, surface, EGL_HEIGHT, &surfH);
-        if (surfW <= 0) surfW = static_cast<EGLint>(width);
-        if (surfH <= 0) surfH = static_cast<EGLint>(height);
-
-        glViewport(0, 0, surfW, surfH);
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_CULL_FACE);
-        glDisable(GL_BLEND);
-
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, texture);
-        if (linearFilter != wantLinear) {
-            linearFilter = wantLinear;
-            const GLint f = linearFilter ? GL_LINEAR : GL_NEAREST;
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
-        }
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        if (texWidth != width || texHeight != height) {
-            glTexImage2D(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA,
-                static_cast<GLsizei>(width),
-                static_cast<GLsizei>(height),
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                pixels);
-            texWidth = width;
-            texHeight = height;
-        } else {
-            glTexSubImage2D(
-                GL_TEXTURE_2D,
-                0,
-                0,
-                0,
-                static_cast<GLsizei>(width),
-                static_cast<GLsizei>(height),
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                pixels);
-        }
-
-        static const GLfloat kVertices[] = {
-            -1.0f,  1.0f,
-             1.0f,  1.0f,
-            -1.0f, -1.0f,
-             1.0f, -1.0f,
-        };
-        static const GLfloat kTexCoords[] = {
-            0.0f, 0.0f,
-            1.0f, 0.0f,
-            0.0f, 1.0f,
-            1.0f, 1.0f,
-        };
-
-        glUseProgram(program);
-        glUniform1i(samplerLoc, 0);
-        glEnableVertexAttribArray(static_cast<GLuint>(posLoc));
-        glVertexAttribPointer(static_cast<GLuint>(posLoc), 2, GL_FLOAT, GL_FALSE, 0, kVertices);
-        glEnableVertexAttribArray(static_cast<GLuint>(texLoc));
-        glVertexAttribPointer(static_cast<GLuint>(texLoc), 2, GL_FLOAT, GL_FALSE, 0, kTexCoords);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        glDisableVertexAttribArray(static_cast<GLuint>(posLoc));
-        glDisableVertexAttribArray(static_cast<GLuint>(texLoc));
-
-        const EGLBoolean swapped = eglSwapBuffers(display, surface);
-        if (!swapped) {
-            LOGW("eglSwapBuffers failed: 0x%x", eglGetError());
-            eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-            destroySurface();
-            return false;
-        }
-
-        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        return true;
-    }
-};
-
 struct EmulatorRuntime {
     std::mutex coreMutex;
     std::mutex windowMutex;
 
     struct mCore* core = nullptr;
     ANativeWindow* window = nullptr;
-    GlRenderer gl;
     unsigned videoWidth = 240;
     unsigned videoHeight = 160;
-    std::vector<color_t> videoBuffer;
-    std::vector<color_t> renderCopy;
+    std::vector<color_t> scratchBuffer;
 
     std::atomic<bool> running{false};
     std::atomic<bool> paused{false};
@@ -554,7 +255,7 @@ void emulationLoop() {
     int emulatedFramesInWindow = 0;
     uint64_t totalFrames = 0;
     uint64_t postedFrames = 0;
-    uint64_t renderFailures = 0;
+    uint64_t lockFailures = 0;
     bool loggedFirstPost = false;
     bool loggedMissingWindow = false;
     auto nextFrameTime = clock::now();
@@ -570,10 +271,6 @@ void emulationLoop() {
         const double speed = g_rt.speedMultiplier.load(std::memory_order_relaxed);
         const int steps = speed >= 1.5 ? static_cast<int>(std::round(speed)) : 1;
 
-        unsigned frameW = 0;
-        unsigned frameH = 0;
-        bool hasFrame = false;
-
         {
             std::lock_guard<std::mutex> lock(g_rt.coreMutex);
             if (!g_rt.core) {
@@ -581,58 +278,85 @@ void emulationLoop() {
                 continue;
             }
 
-            const size_t pixelCount =
-                static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight;
-            if (g_rt.videoBuffer.size() < pixelCount) {
-                g_rt.videoBuffer.resize(pixelCount);
-                g_rt.core->setVideoBuffer(
-                    g_rt.core,
-                    g_rt.videoBuffer.data(),
-                    g_rt.videoWidth);
-            }
-
             g_rt.core->setKeys(g_rt.core, g_rt.keyMask.load(std::memory_order_relaxed));
 
-            for (int s = 0; s < steps; ++s) {
-                g_rt.core->runFrame(g_rt.core);
-                pumpAudioSamples(g_rt.core, steps);
-                ++emulatedFramesInWindow;
-                ++totalFrames;
-            }
-
-            if (g_rt.renderCopy.size() < pixelCount) {
-                g_rt.renderCopy.resize(pixelCount);
-            }
-            std::memcpy(
-                g_rt.renderCopy.data(),
-                g_rt.videoBuffer.data(),
-                pixelCount * sizeof(color_t));
-            frameW = g_rt.videoWidth;
-            frameH = g_rt.videoHeight;
-            hasFrame = true;
-        }
-
-        if (hasFrame) {
-            std::lock_guard<std::mutex> wlock(g_rt.windowMutex);
-            if (g_rt.window) {
-                if (g_rt.gl.render(g_rt.window, g_rt.renderCopy.data(), frameW, frameH, g_rt.linearFilter.load(std::memory_order_relaxed))) {
-                    ++postedFrames;
-                    if (!loggedFirstPost) {
-                        LOGI("First GL frame posted: %ux%u", frameW, frameH);
-                        loggedFirstPost = true;
-                    }
-                } else {
-                    ++renderFailures;
-                    if (renderFailures == 1 || renderFailures % 300 == 0) {
-                        LOGW(
-                            "GL render failed: failures=%llu",
-                            static_cast<unsigned long long>(renderFailures));
-                    }
+            // 1) 快进跳帧：前 (steps - 1) 帧使用内存缓冲快速推进模拟状态，不触碰 Surface
+            if (steps > 1) {
+                if (g_rt.scratchBuffer.size() < static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight) {
+                    g_rt.scratchBuffer.resize(static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight);
                 }
-            } else if (!loggedMissingWindow) {
-                LOGW("No ANativeWindow attached; waiting for Surface");
-                loggedMissingWindow = true;
+                g_rt.core->setVideoBuffer(g_rt.core, g_rt.scratchBuffer.data(), g_rt.videoWidth);
+                for (int s = 0; s < steps - 1; ++s) {
+                    g_rt.core->runFrame(g_rt.core);
+                    pumpAudioSamples(g_rt.core, steps);
+                    ++emulatedFramesInWindow;
+                    ++totalFrames;
+                }
             }
+
+            // 2) 真正零拷贝渲染帧：直接锁定 ANativeWindow_Buffer 并让 mGBA 写入硬件缓冲区
+            bool posted = false;
+            {
+                std::lock_guard<std::mutex> wlock(g_rt.windowMutex);
+                if (g_rt.window) {
+                    ANativeWindow_Buffer buf{};
+                    const int lockResult = ANativeWindow_lock(g_rt.window, &buf, nullptr);
+                    if (lockResult == 0) {
+                        g_rt.core->setVideoBuffer(
+                            g_rt.core,
+                            static_cast<color_t*>(buf.bits),
+                            static_cast<size_t>(buf.stride));
+                        g_rt.core->runFrame(g_rt.core);
+                        // mGBA XBGR8888 高字节 alpha 默认为 0；原地置位 alpha=0xFF（零额外缓冲、零 memcpy）
+                        auto* pixels = static_cast<uint32_t*>(buf.bits);
+                        const int32_t maxH = buf.height < static_cast<int32_t>(g_rt.videoHeight)
+                            ? buf.height
+                            : static_cast<int32_t>(g_rt.videoHeight);
+                        const int32_t maxW = buf.width < static_cast<int32_t>(g_rt.videoWidth)
+                            ? buf.width
+                            : static_cast<int32_t>(g_rt.videoWidth);
+                        for (int32_t y = 0; y < maxH; ++y) {
+                            uint32_t* row = pixels + y * buf.stride;
+                            for (int32_t x = 0; x < maxW; ++x) {
+                                row[x] |= 0xFF000000u;
+                            }
+                        }
+                        ANativeWindow_unlockAndPost(g_rt.window);
+                        posted = true;
+                        ++postedFrames;
+                        if (!loggedFirstPost) {
+                            LOGI(
+                                "First zero-copy frame posted: %ux%u stride=%d format=%d",
+                                g_rt.videoWidth,
+                                g_rt.videoHeight,
+                                buf.stride,
+                                buf.format);
+                            loggedFirstPost = true;
+                        }
+                    } else {
+                        ++lockFailures;
+                        if (lockFailures == 1 || lockFailures % 300 == 0) {
+                            LOGW(
+                                "ANativeWindow_lock failed: result=%d failures=%llu",
+                                lockResult,
+                                static_cast<unsigned long long>(lockFailures));
+                        }
+                    }
+                } else if (!loggedMissingWindow) {
+                    LOGW("No ANativeWindow attached; rendering frames to scratch buffer");
+                    loggedMissingWindow = true;
+                }
+            }
+            if (!posted) {
+                if (g_rt.scratchBuffer.size() < static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight) {
+                    g_rt.scratchBuffer.resize(static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight);
+                }
+                g_rt.core->setVideoBuffer(g_rt.core, g_rt.scratchBuffer.data(), g_rt.videoWidth);
+                g_rt.core->runFrame(g_rt.core);
+            }
+            pumpAudioSamples(g_rt.core, steps);
+            ++emulatedFramesInWindow;
+            ++totalFrames;
         }
 
         // 统计实时 FPS 与倍率
@@ -647,12 +371,12 @@ void emulationLoop() {
         }
         if (now - lastLoopLogTime >= std::chrono::seconds(5)) {
             LOGD(
-                "Loop alive: fps=%.1f speed=%.2fx frames=%llu posted=%llu failures=%llu",
+                "Loop alive: fps=%.1f speed=%.2fx frames=%llu posted=%llu lockFailures=%llu",
                 g_rt.measuredFps.load(std::memory_order_relaxed),
                 g_rt.measuredSpeed.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(totalFrames),
                 static_cast<unsigned long long>(postedFrames),
-                static_cast<unsigned long long>(renderFailures));
+                static_cast<unsigned long long>(lockFailures));
             lastLoopLogTime = now;
         }
 
@@ -667,16 +391,12 @@ void emulationLoop() {
         }
     }
 
-    {
-        std::lock_guard<std::mutex> wlock(g_rt.windowMutex);
-        g_rt.gl.destroyAll();
-    }
 
     LOGI(
         "Emulation thread stopped: frames=%llu posted=%llu failures=%llu",
         static_cast<unsigned long long>(totalFrames),
         static_cast<unsigned long long>(postedFrames),
-        static_cast<unsigned long long>(renderFailures));
+        static_cast<unsigned long long>(lockFailures));
 }
 
 
@@ -730,7 +450,6 @@ Java_com_alphagba_emu_MainActivity_nativeSetSurface(
     jint width,
     jint height) {
     std::lock_guard<std::mutex> lock(g_rt.windowMutex);
-    g_rt.gl.destroySurface();
     if (g_rt.window) {
         LOGI("Detaching ANativeWindow surface");
         ANativeWindow_release(g_rt.window);
@@ -738,8 +457,17 @@ Java_com_alphagba_emu_MainActivity_nativeSetSurface(
     }
     if (surface != nullptr) {
         g_rt.window = ANativeWindow_fromSurface(env, surface);
-        if (g_rt.window) {
-            LOGI("Surface attached: %dx%d", width, height);
+        if (g_rt.window && width > 0 && height > 0) {
+            const int geometryResult = ANativeWindow_setBuffersGeometry(
+                g_rt.window,
+                width,
+                height,
+                WINDOW_FORMAT_RGBA_8888);
+            LOGI(
+                "Surface attached: %dx%d, geometry result=%d",
+                width,
+                height,
+                geometryResult);
         } else {
             LOGE("ANativeWindow_fromSurface failed (%dx%d)", width, height);
         }
@@ -800,12 +528,12 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
                 // 关键：必须在 reset() 之前挂载稳定视频缓冲，确保 mGBA 启用软件视频渲染器。
                 const size_t pixelCount =
                     static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight;
-                if (g_rt.videoBuffer.size() < pixelCount) {
-                    g_rt.videoBuffer.resize(pixelCount);
+                if (g_rt.scratchBuffer.size() < pixelCount) {
+                    g_rt.scratchBuffer.resize(pixelCount);
                 }
                 core->setVideoBuffer(
                     core,
-                    g_rt.videoBuffer.data(),
+                    g_rt.scratchBuffer.data(),
                     g_rt.videoWidth);
                 LOGI(
                     "Video buffer attached before reset: %ux%u",
@@ -871,10 +599,10 @@ Java_com_alphagba_emu_MainActivity_nativeReset(JNIEnv* /*env*/, jobject /*thiz*/
     if (g_rt.core) {
         const size_t pixelCount =
             static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight;
-        if (g_rt.videoBuffer.size() < pixelCount) {
-            g_rt.videoBuffer.resize(pixelCount);
+        if (g_rt.scratchBuffer.size() < pixelCount) {
+            g_rt.scratchBuffer.resize(pixelCount);
         }
-        g_rt.core->setVideoBuffer(g_rt.core, g_rt.videoBuffer.data(), g_rt.videoWidth);
+        g_rt.core->setVideoBuffer(g_rt.core, g_rt.scratchBuffer.data(), g_rt.videoWidth);
         g_rt.core->reset(g_rt.core);
         LOGI("Core reset complete");
     }
