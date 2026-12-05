@@ -2,6 +2,7 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <dlfcn.h>
 #include <jni.h>
 
 #include <atomic>
@@ -190,8 +191,14 @@ AAudioStream* openAaudioWithMode(int32_t sr, aaudio_performance_mode_t mode, aau
     AAudioStreamBuilder_setSampleRate(builder, sr);
     AAudioStreamBuilder_setChannelCount(builder, 2);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
-    AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
-    AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC);
+    using SetUsageFn = void (*)(AAudioStreamBuilder*, aaudio_usage_t);
+    using SetContentFn = void (*)(AAudioStreamBuilder*, aaudio_content_type_t);
+    if (auto setUsage = reinterpret_cast<SetUsageFn>(dlsym(RTLD_DEFAULT, "AAudioStreamBuilder_setUsage"))) {
+        setUsage(builder, AAUDIO_USAGE_GAME);
+    }
+    if (auto setContent = reinterpret_cast<SetContentFn>(dlsym(RTLD_DEFAULT, "AAudioStreamBuilder_setContentType"))) {
+        setContent(builder, AAUDIO_CONTENT_TYPE_MUSIC);
+    }
     AAudioStreamBuilder_setPerformanceMode(builder, mode);
     AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
     AAudioStreamBuilder_setDataCallback(builder, audioDataCallback, &g_rt);
@@ -281,6 +288,59 @@ void pumpAudioSamples(struct mCore* core, int speedStepCount) {
         }
     }
 }
+
+void writeBmpThumbnail(const std::string& path, const uint32_t* pixels, int32_t w, int32_t h, int32_t stride) {
+    if (path.empty() || !pixels || w <= 0 || h <= 0) return;
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return;
+    const int rowBytes = w * 3;
+    const int pad = (4 - (rowBytes % 4)) % 4;
+    const uint32_t imgSize = static_cast<uint32_t>((rowBytes + pad) * h);
+    const uint32_t fileSize = 54u + imgSize;
+    uint8_t header[54] = {0};
+    header[0] = 'B'; header[1] = 'M';
+    std::memcpy(header + 2, &fileSize, 4);
+    uint32_t offset = 54;
+    std::memcpy(header + 10, &offset, 4);
+    uint32_t dibSize = 40;
+    std::memcpy(header + 14, &dibSize, 4);
+    std::memcpy(header + 18, &w, 4);
+    std::memcpy(header + 22, &h, 4);
+    uint16_t planes = 1, bpp = 24;
+    std::memcpy(header + 26, &planes, 2);
+    std::memcpy(header + 28, &bpp, 2);
+    std::memcpy(header + 34, &imgSize, 4);
+    std::fwrite(header, 1, 54, f);
+
+    std::vector<uint8_t> rowBuf(static_cast<size_t>(rowBytes + pad), 0);
+    for (int32_t y = h - 1; y >= 0; --y) {
+        const uint32_t* src = pixels + y * stride;
+        for (int32_t x = 0; x < w; ++x) {
+            const uint32_t c = src[x];
+            rowBuf[x * 3 + 0] = static_cast<uint8_t>((c >> 16) & 0xFF); // B
+            rowBuf[x * 3 + 1] = static_cast<uint8_t>((c >> 8) & 0xFF);  // G
+            rowBuf[x * 3 + 2] = static_cast<uint8_t>(c & 0xFF);         // R
+        }
+        std::fwrite(rowBuf.data(), 1, rowBuf.size(), f);
+    }
+    std::fclose(f);
+}
+
+inline void fillOpaqueAlphaRow(uint32_t* row, int32_t width) {
+    int32_t x = 0;
+    if ((reinterpret_cast<uintptr_t>(row) & 7u) == 0) {
+        auto* row64 = reinterpret_cast<uint64_t*>(row);
+        const int32_t pairs = width / 2;
+        for (int32_t i = 0; i < pairs; ++i) {
+            row64[i] |= 0xFF000000FF000000ULL;
+        }
+        x = pairs * 2;
+    }
+    for (; x < width; ++x) {
+        row[x] |= 0xFF000000u;
+    }
+}
+
 
 void emulationLoop() {
     using clock = std::chrono::steady_clock;
@@ -441,58 +501,6 @@ void emulationLoop() {
 }
 
 
-
-void writeBmpThumbnail(const std::string& path, const uint32_t* pixels, int32_t w, int32_t h, int32_t stride) {
-    if (path.empty() || !pixels || w <= 0 || h <= 0) return;
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return;
-    const int rowBytes = w * 3;
-    const int pad = (4 - (rowBytes % 4)) % 4;
-    const uint32_t imgSize = static_cast<uint32_t>((rowBytes + pad) * h);
-    const uint32_t fileSize = 54u + imgSize;
-    uint8_t header[54] = {0};
-    header[0] = 'B'; header[1] = 'M';
-    std::memcpy(header + 2, &fileSize, 4);
-    uint32_t offset = 54;
-    std::memcpy(header + 10, &offset, 4);
-    uint32_t dibSize = 40;
-    std::memcpy(header + 14, &dibSize, 4);
-    std::memcpy(header + 18, &w, 4);
-    std::memcpy(header + 22, &h, 4);
-    uint16_t planes = 1, bpp = 24;
-    std::memcpy(header + 26, &planes, 2);
-    std::memcpy(header + 28, &bpp, 2);
-    std::memcpy(header + 34, &imgSize, 4);
-    std::fwrite(header, 1, 54, f);
-
-    std::vector<uint8_t> rowBuf(static_cast<size_t>(rowBytes + pad), 0);
-    for (int32_t y = h - 1; y >= 0; --y) {
-        const uint32_t* src = pixels + y * stride;
-        for (int32_t x = 0; x < w; ++x) {
-            const uint32_t c = src[x];
-            rowBuf[x * 3 + 0] = static_cast<uint8_t>((c >> 16) & 0xFF); // B
-            rowBuf[x * 3 + 1] = static_cast<uint8_t>((c >> 8) & 0xFF);  // G
-            rowBuf[x * 3 + 2] = static_cast<uint8_t>(c & 0xFF);         // R
-        }
-        std::fwrite(rowBuf.data(), 1, rowBuf.size(), f);
-    }
-    std::fclose(f);
-}
-
-inline void fillOpaqueAlphaRow(uint32_t* row, int32_t width) {
-    int32_t x = 0;
-    if ((reinterpret_cast<uintptr_t>(row) & 7u) == 0) {
-        auto* row64 = reinterpret_cast<uint64_t*>(row);
-        const int32_t pairs = width / 2;
-        for (int32_t i = 0; i < pairs; ++i) {
-            row64[i] |= 0xFF000000FF000000ULL;
-        }
-        x = pairs * 2;
-    }
-    for (; x < width; ++x) {
-        row[x] |= 0xFF000000u;
-    }
-}
 
 void applyOptionsToCoreLocked(struct mCore* core) {
     if (!core) return;
