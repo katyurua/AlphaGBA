@@ -14,6 +14,7 @@ import '../../core/models/emulator_settings.dart';
 import '../../core/models/rom_entry.dart';
 import '../../core/services/cheat_storage_service.dart';
 import '../../core/services/debug_log_service.dart';
+import '../../core/services/library_service.dart';
 import '../../core/services/settings_service.dart';
 import '../../l10n/app_localizations.dart';
 import '../theme/controller_skins.dart';
@@ -46,6 +47,8 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   double _currentSpeed = 1.0;
   bool _paused = false;
   bool _hideTouchForGamepad = false;
+  bool _editingLayout = false;
+  String? _selectedControlKey;
   Timer? _autoSaveTimer;
   List<CheatCode> _cheats = [];
 
@@ -214,6 +217,41 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     await widget.engine.controller.setSpeedMultiplier(speed);
   }
 
+
+  Future<void> _enterLayoutEditor(bool isLandscape) async {
+    widget.engine.input.releaseAll();
+    if (!_paused) {
+      await widget.engine.controller.pause();
+    }
+    setState(() {
+      _hideTouchForGamepad = false;
+      _editingLayout = true;
+      _selectedControlKey = '${isLandscape ? 'landscape' : 'portrait'}_dpad';
+    });
+  }
+
+  Future<void> _exitLayoutEditor() async {
+    setState(() => _editingLayout = false);
+    if (!_paused) {
+      await widget.engine.controller.resume();
+    }
+  }
+
+  Future<void> _updatePlacement(String key, ControlPlacement next) async {
+    final s = widget.settingsService.notifier.value;
+    final updated = Map<String, ControlPlacement>.from(s.customLayouts);
+    updated[key] = next;
+    await widget.settingsService.update(s.copyWith(customLayouts: updated));
+  }
+
+  Future<void> _resetOrientationLayout(bool isLandscape) async {
+    final prefix = isLandscape ? 'landscape_' : 'portrait_';
+    final s = widget.settingsService.notifier.value;
+    final updated = Map<String, ControlPlacement>.from(s.customLayouts)
+      ..removeWhere((k, _) => k.startsWith(prefix));
+    await widget.settingsService.update(s.copyWith(customLayouts: updated));
+  }
+
   Future<void> _togglePause() async {
     if (_paused) {
       await widget.engine.controller.resume();
@@ -373,6 +411,21 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          if (thumb != null && thumb.existsSync())
+                            IconButton(
+                              icon: const Icon(Icons.photo_library_outlined, size: 20),
+                              tooltip: l10n.setAsCover,
+                              onPressed: () async {
+                                await LibraryService().setManualCover(widget.rom, thumb.path);
+                                if (!ctx.mounted) return;
+                                Navigator.pop(ctx);
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text(l10n.coverSetSuccess)),
+                                  );
+                                }
+                              },
+                            ),
                           TextButton(
                             onPressed: () async {
                               if (info.exists) {
@@ -593,6 +646,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
           metricsStream: widget.engine.controller.metricsStream,
           onBack: () => Navigator.of(context).pop(),
           onTogglePause: _togglePause,
+          onEditLayout: () => _enterLayoutEditor(isLandscape),
           onSaveStates: _openSaveStatesSheet,
           onCheats: _openCheatsSheet,
           onSettings: () async {
@@ -651,6 +705,12 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                               opacity: settings.controllerOpacity,
                               turboALabel: l10n.turboA,
                               turboBLabel: l10n.turboB,
+                              layouts: settings.customLayouts,
+                              editingMode: _editingLayout,
+                              selectedGroupKey: _selectedControlKey,
+                              onSelectGroup: (k) =>
+                                  setState(() => _selectedControlKey = k),
+                              onUpdatePlacement: _updatePlacement,
                               isLandscape: true,
                             ),
                           )
@@ -665,12 +725,47 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                               child: const Icon(Icons.gamepad_rounded),
                             ),
                           ),
-                        Positioned(top: 6, left: 0, right: 0, child: hudBar),
+                        Positioned(
+                          top: 6,
+                          left: 0,
+                          right: 0,
+                          child: _editingLayout
+                              ? _LayoutEditorBar(
+                                  l10n: l10n,
+                                  selectedPlacement: _selectedControlKey != null
+                                      ? settings.placementFor(_selectedControlKey!)
+                                      : const ControlPlacement(),
+                                  onScaleChanged: (s) {
+                                    if (_selectedControlKey != null) {
+                                      final cur = settings.placementFor(_selectedControlKey!);
+                                      _updatePlacement(_selectedControlKey!, cur.copyWith(scale: s));
+                                    }
+                                  },
+                                  onReset: () => _resetOrientationLayout(isLandscape),
+                                  onDone: _exitLayoutEditor,
+                                )
+                              : hudBar,
+                        ),
                       ],
                     )
                   : Column(
                       children: [
-                        hudBar,
+                        _editingLayout
+                            ? _LayoutEditorBar(
+                                l10n: l10n,
+                                selectedPlacement: _selectedControlKey != null
+                                    ? settings.placementFor(_selectedControlKey!)
+                                    : const ControlPlacement(),
+                                onScaleChanged: (s) {
+                                  if (_selectedControlKey != null) {
+                                    final cur = settings.placementFor(_selectedControlKey!);
+                                    _updatePlacement(_selectedControlKey!, cur.copyWith(scale: s));
+                                  }
+                                },
+                                onReset: () => _resetOrientationLayout(isLandscape),
+                                onDone: _exitLayoutEditor,
+                              )
+                            : hudBar,
                         ConstrainedBox(
                           constraints: BoxConstraints(
                             maxHeight:
@@ -700,6 +795,12 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                                   opacity: settings.controllerOpacity,
                                   turboALabel: l10n.turboA,
                                   turboBLabel: l10n.turboB,
+                                  layouts: settings.customLayouts,
+                                  editingMode: _editingLayout,
+                                  selectedGroupKey: _selectedControlKey,
+                                  onSelectGroup: (k) =>
+                                      setState(() => _selectedControlKey = k),
+                                  onUpdatePlacement: _updatePlacement,
                                   isLandscape: false,
                                 )
                               : Center(
@@ -786,6 +887,7 @@ class _QuickHudBar extends StatelessWidget {
   final Stream<EmulatorMetrics> metricsStream;
   final VoidCallback onBack;
   final VoidCallback onTogglePause;
+  final VoidCallback onEditLayout;
   final VoidCallback onSaveStates;
   final VoidCallback onCheats;
   final VoidCallback onSettings;
@@ -797,6 +899,7 @@ class _QuickHudBar extends StatelessWidget {
     required this.metricsStream,
     required this.onBack,
     required this.onTogglePause,
+    required this.onEditLayout,
     required this.onSaveStates,
     required this.onCheats,
     required this.onSettings,
@@ -847,6 +950,11 @@ class _QuickHudBar extends StatelessWidget {
             onPressed: onTogglePause,
           ),
           IconButton(
+            icon: const Icon(Icons.open_with_rounded, color: Colors.white),
+            tooltip: l10n.editLayout,
+            onPressed: onEditLayout,
+          ),
+          IconButton(
             icon: const Icon(Icons.save_rounded, color: Colors.white),
             tooltip: l10n.saveStates,
             onPressed: onSaveStates,
@@ -860,6 +968,80 @@ class _QuickHudBar extends StatelessWidget {
             icon: const Icon(Icons.tune_rounded, color: Colors.white),
             tooltip: l10n.settingsTitle,
             onPressed: onSettings,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _LayoutEditorBar extends StatelessWidget {
+  final AppLocalizations l10n;
+  final ControlPlacement selectedPlacement;
+  final ValueChanged<double> onScaleChanged;
+  final VoidCallback onReset;
+  final VoidCallback onDone;
+
+  const _LayoutEditorBar({
+    required this.l10n,
+    required this.selectedPlacement,
+    required this.onScaleChanged,
+    required this.onReset,
+    required this.onDone,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.78),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.amberAccent.withValues(alpha: 0.6)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  l10n.layoutEditorHint,
+                  style: const TextStyle(color: Colors.white, fontSize: 12),
+                ),
+              ),
+              TextButton(
+                onPressed: onReset,
+                child: Text(l10n.resetLayout,
+                    style: const TextStyle(color: Colors.white70)),
+              ),
+              const SizedBox(width: 4),
+              FilledButton(
+                onPressed: onDone,
+                child: Text(l10n.done),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              Text(
+                l10n.selectedControlScale(
+                    selectedPlacement.scale.toStringAsFixed(2)),
+                style: const TextStyle(
+                    color: Colors.amberAccent,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700),
+              ),
+              Expanded(
+                child: Slider(
+                  value: selectedPlacement.scale.clamp(0.65, 1.60),
+                  min: 0.65,
+                  max: 1.60,
+                  onChanged: onScaleChanged,
+                ),
+              ),
+            ],
           ),
         ],
       ),

@@ -85,6 +85,43 @@ class _LibraryScreenState extends State<LibraryScreen> {
     await _refresh();
   }
 
+  Future<void> _showGameOptions(RomEntry entry, CoverImageInfo? cover) async {
+    final l10n = AppLocalizations.of(context)!;
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (cover != null && cover.isManual)
+              ListTile(
+                leading: const Icon(Icons.auto_awesome_rounded),
+                title: Text(l10n.resetAutoCover),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  await widget.libraryService.clearManualCover(entry);
+                  await _refresh();
+                  if (!mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(l10n.autoCoverRestored)),
+                  );
+                },
+              ),
+            ListTile(
+              leading: Icon(Icons.delete_outline_rounded,
+                  color: Theme.of(context).colorScheme.error),
+              title: Text(l10n.deleteGame),
+              onTap: () async {
+                Navigator.pop(ctx);
+                await _confirmDelete(entry);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _confirmDelete(RomEntry entry) async {
     final l10n = AppLocalizations.of(context)!;
     final ok = await showDialog<bool>(
@@ -114,6 +151,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
     final lastPlayed = _games.where((g) => g.lastPlayedAt != null).firstOrNull;
+    final lastCover = lastPlayed != null
+        ? widget.libraryService.resolveCoverImage(lastPlayed)
+        : null;
     final filtered = _games.where((g) {
       if (_filter != null && g.platform != _filter) return false;
       if (_query.isNotEmpty &&
@@ -169,9 +209,22 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(16)),
                 child: ListTile(
-                  leading: const CircleAvatar(
-                    child: Icon(Icons.play_arrow_rounded),
-                  ),
+                  leading: lastCover != null
+                      ? ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: Image.file(
+                            lastCover.file,
+                            key: ValueKey(
+                                'hero_${lastPlayed.id}_${lastCover.modifiedMs}'),
+                            width: 54,
+                            height: 36,
+                            fit: BoxFit.cover,
+                            filterQuality: FilterQuality.none,
+                          ),
+                        )
+                      : const CircleAvatar(
+                          child: Icon(Icons.play_arrow_rounded),
+                        ),
                   title: Text(
                     lastPlayed.title,
                     maxLines: 1,
@@ -287,10 +340,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
                         itemCount: filtered.length,
                         itemBuilder: (context, idx) {
                           final game = filtered[idx];
+                          final cover =
+                              widget.libraryService.resolveCoverImage(game);
                           return _GameCard(
                             game: game,
+                            cover: cover,
                             onTap: () => _launchGame(game),
-                            onLongPress: () => _confirmDelete(game),
+                            onLongPress: () => _showGameOptions(game, cover),
                           );
                         },
                       ),
@@ -329,11 +385,13 @@ class _FilterChip extends StatelessWidget {
 
 class _GameCard extends StatelessWidget {
   final RomEntry game;
+  final CoverImageInfo? cover;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
 
   const _GameCard({
     required this.game,
+    required this.cover,
     required this.onTap,
     required this.onLongPress,
   });
@@ -375,14 +433,23 @@ class _GameCard extends StatelessWidget {
                   ),
                 ),
                 child: Stack(
+                  fit: StackFit.expand,
                   children: [
-                    Center(
-                      child: Icon(
-                        Icons.sports_esports_rounded,
-                        size: 48,
-                        color: Colors.white.withValues(alpha: 0.85),
+                    if (cover != null)
+                      Image.file(
+                        cover!.file,
+                        key: ValueKey('${game.id}_${cover!.modifiedMs}'),
+                        fit: BoxFit.cover,
+                        filterQuality: FilterQuality.none,
+                      )
+                    else
+                      Center(
+                        child: Icon(
+                          Icons.sports_esports_rounded,
+                          size: 48,
+                          color: Colors.white.withValues(alpha: 0.85),
+                        ),
                       ),
-                    ),
                     if (game.gameCode != null)
                       Positioned(
                         bottom: 8,
@@ -391,13 +458,13 @@ class _GameCard extends StatelessWidget {
                           padding: const EdgeInsets.symmetric(
                               horizontal: 6, vertical: 2),
                           decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.35),
+                            color: Colors.black.withValues(alpha: 0.55),
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: Text(
                             game.gameCode!,
                             style: const TextStyle(
-                              color: Colors.white70,
+                              color: Colors.white,
                               fontSize: 10,
                               fontWeight: FontWeight.w700,
                             ),
@@ -411,7 +478,7 @@ class _GameCard extends StatelessWidget {
                         padding: const EdgeInsets.symmetric(
                             horizontal: 8, vertical: 3),
                         decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.45),
+                          color: Colors.black.withValues(alpha: 0.55),
                           borderRadius: BorderRadius.circular(8),
                         ),
                         child: Text(

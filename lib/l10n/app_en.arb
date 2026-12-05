@@ -177,5 +177,21 @@
         "type": "String"
       }
     }
+  },
+  "setAsCover": "Set Cover",
+  "coverSetSuccess": "Game cover updated.",
+  "resetAutoCover": "Use Latest Save as Cover",
+  "autoCoverRestored": "Switched back to latest save cover.",
+  "editLayout": "Edit Controls",
+  "layoutEditorHint": "Drag to move · Pinch or use slider to resize",
+  "resetLayout": "Reset",
+  "done": "Done",
+  "selectedControlScale": "Scale: {scale}x",
+  "@selectedControlScale": {
+    "placeholders": {
+      "scale": {
+        "type": "String"
+      }
+    }
   }
 }

@@ -6,6 +6,44 @@ enum ControllerSkin {
   retroDmg,
 }
 
+class ControlPlacement {
+  final double offsetX;
+  final double offsetY;
+  final double scale;
+
+  const ControlPlacement({
+    this.offsetX = 0.0,
+    this.offsetY = 0.0,
+    this.scale = 1.0,
+  });
+
+  ControlPlacement copyWith({
+    double? offsetX,
+    double? offsetY,
+    double? scale,
+  }) {
+    return ControlPlacement(
+      offsetX: offsetX ?? this.offsetX,
+      offsetY: offsetY ?? this.offsetY,
+      scale: (scale ?? this.scale).clamp(0.65, 1.60),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'dx': offsetX,
+        'dy': offsetY,
+        's': scale,
+      };
+
+  factory ControlPlacement.fromJson(Map<String, dynamic> json) {
+    return ControlPlacement(
+      offsetX: (json['dx'] as num?)?.toDouble() ?? 0.0,
+      offsetY: (json['dy'] as num?)?.toDouble() ?? 0.0,
+      scale: ((json['s'] as num?)?.toDouble() ?? 1.0).clamp(0.65, 1.60),
+    );
+  }
+}
+
 class EmulatorSettings {
   final String? localeCode; // null = system, 'en', 'zh'
   final ControllerSkin skin;
@@ -20,6 +58,7 @@ class EmulatorSettings {
   final bool autoHideControlsOnGamepad;
   final bool showFps;
   final bool crispPixelFilter;
+  final Map<String, ControlPlacement> customLayouts;
 
   // mGBA 核心级设置
   final bool interframeBlending;
@@ -46,6 +85,7 @@ class EmulatorSettings {
     this.autoHideControlsOnGamepad = true,
     this.showFps = true,
     this.crispPixelFilter = true,
+    this.customLayouts = const {},
     this.interframeBlending = false,
     this.frameskip = 0,
     this.skipBios = true,
@@ -56,6 +96,9 @@ class EmulatorSettings {
     this.autoSaveIntervalSec = 30,
     this.autoSaveLoadState = false,
   });
+
+  ControlPlacement placementFor(String key) =>
+      customLayouts[key] ?? const ControlPlacement();
 
   EmulatorSettings copyWith({
     String? localeCode,
@@ -72,6 +115,7 @@ class EmulatorSettings {
     bool? autoHideControlsOnGamepad,
     bool? showFps,
     bool? crispPixelFilter,
+    Map<String, ControlPlacement>? customLayouts,
     bool? interframeBlending,
     int? frameskip,
     bool? skipBios,
@@ -98,6 +142,7 @@ class EmulatorSettings {
           autoHideControlsOnGamepad ?? this.autoHideControlsOnGamepad,
       showFps: showFps ?? this.showFps,
       crispPixelFilter: crispPixelFilter ?? this.crispPixelFilter,
+      customLayouts: customLayouts ?? this.customLayouts,
       interframeBlending: interframeBlending ?? this.interframeBlending,
       frameskip: frameskip ?? this.frameskip,
       skipBios: skipBios ?? this.skipBios,
@@ -139,6 +184,7 @@ class EmulatorSettings {
         'autoHideControlsOnGamepad': autoHideControlsOnGamepad,
         'showFps': showFps,
         'crispPixelFilter': crispPixelFilter,
+        'customLayouts': customLayouts.map((k, v) => MapEntry(k, v.toJson())),
         'interframeBlending': interframeBlending,
         'frameskip': frameskip,
         'skipBios': skipBios,
@@ -151,6 +197,15 @@ class EmulatorSettings {
       };
 
   factory EmulatorSettings.fromJson(Map<String, dynamic> json) {
+    final rawLayouts = json['customLayouts'] as Map<String, dynamic>?;
+    final parsedLayouts = <String, ControlPlacement>{};
+    if (rawLayouts != null) {
+      rawLayouts.forEach((k, v) {
+        if (v is Map<String, dynamic>) {
+          parsedLayouts[k] = ControlPlacement.fromJson(v);
+        }
+      });
+    }
     return EmulatorSettings(
       localeCode: json['localeCode'] as String?,
       skin: ControllerSkin.values.firstWhere(
@@ -170,6 +225,7 @@ class EmulatorSettings {
           json['autoHideControlsOnGamepad'] as bool? ?? true,
       showFps: json['showFps'] as bool? ?? true,
       crispPixelFilter: json['crispPixelFilter'] as bool? ?? true,
+      customLayouts: parsedLayouts,
       interframeBlending: json['interframeBlending'] as bool? ?? false,
       frameskip: (json['frameskip'] as num?)?.toInt() ?? 0,
       skipBios: json['skipBios'] as bool? ?? true,

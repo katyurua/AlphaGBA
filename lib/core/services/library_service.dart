@@ -10,6 +10,19 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/rom_entry.dart';
 import 'debug_log_service.dart';
 
+
+class CoverImageInfo {
+  final File file;
+  final int modifiedMs;
+  final bool isManual;
+
+  const CoverImageInfo({
+    required this.file,
+    required this.modifiedMs,
+    required this.isManual,
+  });
+}
+
 class LibraryService {
   static const _prefsKey = 'alphagba_rom_library_v1';
   static const _supportedExts = {'.gba', '.gbc', '.gb'};
@@ -190,6 +203,61 @@ class LibraryService {
             (e) => e.id == romId ? e.copyWith(lastPlayedAt: DateTime.now()) : e)
         .toList();
     await _saveLibrary(updated);
+  }
+
+
+  File _manualCoverFile(RomEntry entry) {
+    return File(p.join(entry.saveDir, 'covers', '${entry.id}.cover.bmp'));
+  }
+
+  /// 解析游戏封面：优先使用手动指定的独立副本（原存档被删不受影响）；
+  /// 否则自动扫描 ss0..ss6 中最新修改的存档截图。
+  CoverImageInfo? resolveCoverImage(RomEntry entry) {
+    final manual = _manualCoverFile(entry);
+    if (manual.existsSync()) {
+      return CoverImageInfo(
+        file: manual,
+        modifiedMs: manual.statSync().modified.millisecondsSinceEpoch,
+        isManual: true,
+      );
+    }
+    final romBase = p.basenameWithoutExtension(entry.romPath);
+    File? latestFile;
+    DateTime? latestTime;
+    for (int slot = 0; slot <= 6; slot++) {
+      final f = File(p.join(entry.saveDir, '$romBase.ss$slot.bmp'));
+      if (!f.existsSync()) continue;
+      final mod = f.statSync().modified;
+      if (latestTime == null || mod.isAfter(latestTime)) {
+        latestTime = mod;
+        latestFile = f;
+      }
+    }
+    if (latestFile != null && latestTime != null) {
+      return CoverImageInfo(
+        file: latestFile,
+        modifiedMs: latestTime.millisecondsSinceEpoch,
+        isManual: false,
+      );
+    }
+    return null;
+  }
+
+  Future<void> setManualCover(RomEntry entry, String sourceBmpPath) async {
+    final src = File(sourceBmpPath);
+    if (!src.existsSync()) return;
+    final dest = _manualCoverFile(entry);
+    if (!dest.parent.existsSync()) {
+      await dest.parent.create(recursive: true);
+    }
+    await src.copy(dest.path);
+  }
+
+  Future<void> clearManualCover(RomEntry entry) async {
+    final manual = _manualCoverFile(entry);
+    if (manual.existsSync()) {
+      await manual.delete();
+    }
   }
 
   Future<void> removeFromLibrary(String romId) async {

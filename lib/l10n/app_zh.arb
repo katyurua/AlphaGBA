@@ -177,5 +177,21 @@
         "type": "String"
       }
     }
+  },
+  "setAsCover": "设为封面",
+  "coverSetSuccess": "已将该截图设为游戏封面。",
+  "resetAutoCover": "恢复自动封面（最新存档）",
+  "autoCoverRestored": "已恢复为自动显示最新存档截图。",
+  "editLayout": "调整按键布局",
+  "layoutEditorHint": "拖动调整位置 · 双指捏合或下方滑块缩放大小",
+  "resetLayout": "恢复默认",
+  "done": "完成",
+  "selectedControlScale": "当前缩放：{scale}x",
+  "@selectedControlScale": {
+    "placeholders": {
+      "scale": {
+        "type": "String"
+      }
+    }
   }
 }
