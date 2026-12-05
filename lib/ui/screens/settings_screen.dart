@@ -5,6 +5,7 @@ import '../../core/models/emulator_settings.dart';
 import '../../core/services/settings_service.dart';
 import '../../l10n/app_localizations.dart';
 import '../theme/controller_skins.dart';
+import 'about_screen.dart';
 import 'debug_logs_screen.dart';
 
 class SettingsScreen extends StatelessWidget {
@@ -303,6 +304,14 @@ class SettingsScreen extends StatelessWidget {
                 onChanged: (v) =>
                     _updateAndSync(settings.copyWith(sgbBorders: v)),
               ),
+              SwitchListTile(
+                secondary: const Icon(Icons.restore_page_rounded),
+                title: Text(l10n.autoSaveLoadState),
+                subtitle: Text(l10n.autoSaveLoadStateDesc),
+                value: settings.autoSaveLoadState,
+                onChanged: (v) => settingsService
+                    .update(settings.copyWith(autoSaveLoadState: v)),
+              ),
               ListTile(
                 leading: const Icon(Icons.save_as_rounded),
                 title: Text(l10n.autoSaveInterval),
@@ -331,6 +340,16 @@ class SettingsScreen extends StatelessWidget {
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute<void>(
                     builder: (_) => const DebugLogsScreen(),
+                  ),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.info_outline_rounded),
+                title: Text(l10n.aboutTitle),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const AboutScreen(),
                   ),
                 ),
               ),

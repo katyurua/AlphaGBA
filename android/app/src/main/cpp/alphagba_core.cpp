@@ -1,8 +1,8 @@
-#include <aaudio/AAudio.h>
+#include <SLES/OpenSLES.h>
+#include <SLES/OpenSLES_Android.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
-#include <dlfcn.h>
 #include <jni.h>
 
 #include <atomic>
@@ -145,114 +145,132 @@ struct EmulatorRuntime {
     std::atomic<double> measuredSpeed{1.0};
 
     std::thread emuThread;
-    AAudioStream* audioStream = nullptr;
+    SLObjectItf slEngineObj = nullptr;
+    SLEngineItf slEngine = nullptr;
+    SLObjectItf slOutputMix = nullptr;
+    SLObjectItf slPlayerObj = nullptr;
+    SLPlayItf slPlayer = nullptr;
+    SLAndroidSimpleBufferQueueItf slBufferQueue = nullptr;
+    static constexpr size_t kSlBufferFrames = 512;
+    int16_t slBuffers[2][kSlBufferFrames * 2]{};
+    int slBufferIndex = 0;
     AudioRingBuffer audioRing{16384};
     std::vector<int16_t> tempAudioBuf;
 };
 
 EmulatorRuntime g_rt;
 
-aaudio_data_callback_result_t audioDataCallback(
-    AAudioStream* /*stream*/,
-    void* userData,
-    void* audioData,
-    int32_t numFrames) {
-    auto* rt = static_cast<EmulatorRuntime*>(userData);
-    auto* out = static_cast<int16_t*>(audioData);
-
-    const bool ffMute = rt->muteDuringFastForward.load(std::memory_order_relaxed) &&
-                        rt->speedMultiplier.load(std::memory_order_relaxed) > 1.25;
-    if (rt->audioMuted.load(std::memory_order_relaxed) ||
+void fillAudioOutputBuffer(int16_t* out, size_t numFrames) {
+    const bool ffMute = g_rt.muteDuringFastForward.load(std::memory_order_relaxed) &&
+                        g_rt.speedMultiplier.load(std::memory_order_relaxed) > 1.25;
+    if (g_rt.audioMuted.load(std::memory_order_relaxed) ||
         ffMute ||
-        rt->paused.load(std::memory_order_relaxed) ||
-        !rt->running.load(std::memory_order_relaxed)) {
-        std::memset(out, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
-        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+        g_rt.paused.load(std::memory_order_relaxed) ||
+        !g_rt.running.load(std::memory_order_relaxed)) {
+        std::memset(out, 0, numFrames * 2 * sizeof(int16_t));
+        return;
     }
 
-    rt->audioRing.read(out, static_cast<size_t>(numFrames));
-    const float vol = rt->audioVolume.load(std::memory_order_relaxed);
+    g_rt.audioRing.read(out, numFrames);
+    const float vol = g_rt.audioVolume.load(std::memory_order_relaxed);
     if (vol < 0.999f) {
-        const size_t total = static_cast<size_t>(numFrames) * 2;
+        const size_t total = numFrames * 2;
         for (size_t i = 0; i < total; ++i) {
             out[i] = static_cast<int16_t>(out[i] * vol);
         }
     }
-    return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
-AAudioStream* openAaudioWithMode(int32_t sr, aaudio_performance_mode_t mode, aaudio_result_t* outRes) {
-    AAudioStreamBuilder* builder = nullptr;
-    if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK || !builder) {
-        *outRes = AAUDIO_ERROR_NO_MEMORY;
-        return nullptr;
-    }
-    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
-    AAudioStreamBuilder_setSampleRate(builder, sr);
-    AAudioStreamBuilder_setChannelCount(builder, 2);
-    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
-    using SetUsageFn = void (*)(AAudioStreamBuilder*, aaudio_usage_t);
-    using SetContentFn = void (*)(AAudioStreamBuilder*, aaudio_content_type_t);
-    if (auto setUsage = reinterpret_cast<SetUsageFn>(dlsym(RTLD_DEFAULT, "AAudioStreamBuilder_setUsage"))) {
-        setUsage(builder, AAUDIO_USAGE_GAME);
-    }
-    if (auto setContent = reinterpret_cast<SetContentFn>(dlsym(RTLD_DEFAULT, "AAudioStreamBuilder_setContentType"))) {
-        setContent(builder, AAUDIO_CONTENT_TYPE_MUSIC);
-    }
-    AAudioStreamBuilder_setPerformanceMode(builder, mode);
-    AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
-    AAudioStreamBuilder_setDataCallback(builder, audioDataCallback, &g_rt);
-
-    AAudioStream* stream = nullptr;
-    *outRes = AAudioStreamBuilder_openStream(builder, &stream);
-    AAudioStreamBuilder_delete(builder);
-    return stream;
-}
-
-void startAudioEngine() {
-    if (g_rt.audioStream != nullptr) return;
-
-    const int32_t requestedSr = g_rt.activeSampleRate.load(std::memory_order_relaxed);
-    aaudio_result_t res = AAUDIO_OK;
-    AAudioStream* stream = openAaudioWithMode(requestedSr, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY, &res);
-    if (res != AAUDIO_OK || !stream) {
-        LOGW("AAudio LOW_LATENCY failed (%d), falling back to PERFORMANCE_MODE_NONE", res);
-        stream = openAaudioWithMode(requestedSr, AAUDIO_PERFORMANCE_MODE_NONE, &res);
-    }
-    if (res != AAUDIO_OK || !stream) {
-        LOGE("AAudioStreamBuilder_openStream failed: %d", res);
-        return;
-    }
-
-    const int32_t actualSr = AAudioStream_getSampleRate(stream);
-    if (actualSr > 0 && actualSr != requestedSr) {
-        LOGI("AAudio hardware sample rate=%d Hz (requested %d Hz)", actualSr, requestedSr);
-        g_rt.activeSampleRate.store(actualSr, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-        if (g_rt.core) {
-            unsigned freq = g_rt.core->frequency(g_rt.core);
-            if (freq > 0) {
-                blip_t* left = g_rt.core->getAudioChannel(g_rt.core, 0);
-                blip_t* right = g_rt.core->getAudioChannel(g_rt.core, 1);
-                if (left) blip_set_rates(left, freq, actualSr);
-                if (right) blip_set_rates(right, freq, actualSr);
-            }
-        }
-    }
-
-    g_rt.audioStream = stream;
-    aaudio_result_t startRes = AAudioStream_requestStart(stream);
-    LOGI("AAudio stream started (sr=%d Hz, startRes=%d)", actualSr > 0 ? actualSr : requestedSr, startRes);
+void slBufferCallback(SLAndroidSimpleBufferQueueItf bq, void* /*context*/) {
+    int16_t* buf = g_rt.slBuffers[g_rt.slBufferIndex];
+    g_rt.slBufferIndex = 1 - g_rt.slBufferIndex;
+    fillAudioOutputBuffer(buf, EmulatorRuntime::kSlBufferFrames);
+    (*bq)->Enqueue(bq, buf, EmulatorRuntime::kSlBufferFrames * 2 * sizeof(int16_t));
 }
 
 void stopAudioEngine() {
-    if (g_rt.audioStream != nullptr) {
-        AAudioStream_requestStop(g_rt.audioStream);
-        AAudioStream_close(g_rt.audioStream);
-        g_rt.audioStream = nullptr;
-        LOGI("AAudio stream stopped");
+    if (g_rt.slPlayer) {
+        (*g_rt.slPlayer)->SetPlayState(g_rt.slPlayer, SL_PLAYSTATE_STOPPED);
+    }
+    if (g_rt.slPlayerObj) {
+        (*g_rt.slPlayerObj)->Destroy(g_rt.slPlayerObj);
+        g_rt.slPlayerObj = nullptr;
+        g_rt.slPlayer = nullptr;
+        g_rt.slBufferQueue = nullptr;
+    }
+    if (g_rt.slOutputMix) {
+        (*g_rt.slOutputMix)->Destroy(g_rt.slOutputMix);
+        g_rt.slOutputMix = nullptr;
+    }
+    if (g_rt.slEngineObj) {
+        (*g_rt.slEngineObj)->Destroy(g_rt.slEngineObj);
+        g_rt.slEngineObj = nullptr;
+        g_rt.slEngine = nullptr;
     }
     g_rt.audioRing.clear();
+    LOGI("OpenSL ES audio stopped");
+}
+
+void startAudioEngine() {
+    if (g_rt.slPlayerObj != nullptr) return;
+
+    const SLuint32 sr = static_cast<SLuint32>(g_rt.activeSampleRate.load(std::memory_order_relaxed));
+
+    if (slCreateEngine(&g_rt.slEngineObj, 0, nullptr, 0, nullptr, nullptr) != SL_RESULT_SUCCESS ||
+        (*g_rt.slEngineObj)->Realize(g_rt.slEngineObj, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
+        (*g_rt.slEngineObj)->GetInterface(g_rt.slEngineObj, SL_IID_ENGINE, &g_rt.slEngine) != SL_RESULT_SUCCESS) {
+        LOGE("OpenSL ES slCreateEngine failed");
+        stopAudioEngine();
+        return;
+    }
+
+    if ((*g_rt.slEngine)->CreateOutputMix(g_rt.slEngine, &g_rt.slOutputMix, 0, nullptr, nullptr) != SL_RESULT_SUCCESS ||
+        (*g_rt.slOutputMix)->Realize(g_rt.slOutputMix, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS) {
+        LOGE("OpenSL ES CreateOutputMix failed");
+        stopAudioEngine();
+        return;
+    }
+
+    SLDataLocator_AndroidSimpleBufferQueue locBufq = {
+        SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE,
+        2
+    };
+    SLDataFormat_PCM formatPcm = {
+        SL_DATAFORMAT_PCM,
+        2,
+        sr * 1000u,
+        SL_PCMSAMPLEFORMAT_FIXED_16,
+        SL_PCMSAMPLEFORMAT_FIXED_16,
+        SL_SPEAKER_FRONT_LEFT | SL_SPEAKER_FRONT_RIGHT,
+        SL_BYTEORDER_LITTLEENDIAN
+    };
+    SLDataSource audioSrc = {&locBufq, &formatPcm};
+
+    SLDataLocator_OutputMix locOutmix = {SL_DATALOCATOR_OUTPUTMIX, g_rt.slOutputMix};
+    SLDataSink audioSnk = {&locOutmix, nullptr};
+
+    const SLInterfaceID ids[1] = {SL_IID_ANDROIDSIMPLEBUFFERQUEUE};
+    const SLboolean req[1] = {SL_BOOLEAN_TRUE};
+
+    if ((*g_rt.slEngine)->CreateAudioPlayer(g_rt.slEngine, &g_rt.slPlayerObj, &audioSrc, &audioSnk, 1, ids, req) != SL_RESULT_SUCCESS ||
+        (*g_rt.slPlayerObj)->Realize(g_rt.slPlayerObj, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
+        (*g_rt.slPlayerObj)->GetInterface(g_rt.slPlayerObj, SL_IID_PLAY, &g_rt.slPlayer) != SL_RESULT_SUCCESS ||
+        (*g_rt.slPlayerObj)->GetInterface(g_rt.slPlayerObj, SL_IID_ANDROIDSIMPLEBUFFERQUEUE, &g_rt.slBufferQueue) != SL_RESULT_SUCCESS) {
+        LOGE("OpenSL ES CreateAudioPlayer failed (sr=%u)", sr);
+        stopAudioEngine();
+        return;
+    }
+
+    (*g_rt.slBufferQueue)->RegisterCallback(g_rt.slBufferQueue, slBufferCallback, nullptr);
+    (*g_rt.slPlayer)->SetPlayState(g_rt.slPlayer, SL_PLAYSTATE_PLAYING);
+
+    // 预填充两块缓冲区以启动硬件回调链
+    std::memset(g_rt.slBuffers, 0, sizeof(g_rt.slBuffers));
+    g_rt.slBufferIndex = 0;
+    (*g_rt.slBufferQueue)->Enqueue(g_rt.slBufferQueue, g_rt.slBuffers[0], EmulatorRuntime::kSlBufferFrames * 2 * sizeof(int16_t));
+    (*g_rt.slBufferQueue)->Enqueue(g_rt.slBufferQueue, g_rt.slBuffers[1], EmulatorRuntime::kSlBufferFrames * 2 * sizeof(int16_t));
+
+    LOGI("OpenSL ES audio started (%u Hz)", sr);
 }
 
 void pumpAudioSamples(struct mCore* core, int speedStepCount) {
@@ -272,8 +290,14 @@ void pumpAudioSamples(struct mCore* core, int speedStepCount) {
 
     if (speedStepCount <= 1) {
         const size_t written = g_rt.audioRing.write(g_rt.tempAudioBuf.data(), static_cast<size_t>(produced));
-        if (!g_rt.loggedFirstAudio.exchange(true, std::memory_order_relaxed)) {
-            LOGI("Audio: first %d samples pumped (ring write=%zu)", produced, written);
+        int16_t peak = 0;
+        for (int i = 0; i < produced * 2; ++i) {
+            int16_t v = g_rt.tempAudioBuf[i];
+            if (v < 0) v = static_cast<int16_t>(-v);
+            if (v > peak) peak = v;
+        }
+        if (peak > 0 && !g_rt.loggedFirstAudio.exchange(true, std::memory_order_relaxed)) {
+            LOGI("Audio: first non-silent %d samples pumped (peak=%d, ringWrite=%zu)", produced, peak, written);
         }
     } else {
         // 高倍速（如 5x / 10x）下按步长抽样写入，防止环形缓冲区溢出
@@ -930,7 +954,7 @@ Java_com_alphagba_emu_MainActivity_nativeApplyCoreOptions(
         }
     }
 
-    if (sampleRateChanged && g_rt.audioStream != nullptr) {
+    if (sampleRateChanged && g_rt.slPlayerObj != nullptr) {
         stopAudioEngine();
         startAudioEngine();
     }

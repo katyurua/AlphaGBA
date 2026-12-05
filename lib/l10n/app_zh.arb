@@ -162,5 +162,20 @@
   "savNotFound": "当前游戏暂无 .sav 卡带存档文件。",
   "turboA": "连A",
   "turboB": "连B",
-  "showTouchControls": "显示虚拟按键"
+  "showTouchControls": "显示虚拟按键",
+  "autoSaveLoadState": "退出自动存档 / 启动自动读档",
+  "autoSaveLoadStateDesc": "手动开启后，退出游戏自动保存进度，下次进入自动续玩",
+  "aboutTitle": "关于与开源许可",
+  "aboutSubtitle": "高性能安卓 GBA / GBC / GB 模拟器",
+  "corePinnedTitle": "核心模拟引擎（置顶）",
+  "otherLicensesTitle": "框架与第三方开源库",
+  "viewAllLicenses": "查看全部依赖库完整许可",
+  "licenseLabel": "开源协议：{license}",
+  "@licenseLabel": {
+    "placeholders": {
+      "license": {
+        "type": "String"
+      }
+    }
+  }
 }

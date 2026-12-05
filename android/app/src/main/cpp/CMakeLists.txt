@@ -60,7 +60,7 @@ target_compile_options(alphagba_native PRIVATE
 target_link_libraries(alphagba_native PRIVATE
     mgba
     android
-    aaudio
+    OpenSLES
     log
     z
 )

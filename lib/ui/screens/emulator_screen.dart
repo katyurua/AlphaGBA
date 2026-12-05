@@ -96,6 +96,10 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         return;
       }
 
+      if (settings.autoSaveLoadState) {
+        await widget.engine.saveManager.loadState(0);
+      }
+
       _cheats = await widget.cheatStorageService.loadCheats(widget.rom.id);
       if (_cheats.isNotEmpty) {
         await widget.engine.cheatManager.applyCheats(_cheats);
@@ -122,6 +126,9 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive) {
+      if (widget.settingsService.notifier.value.autoSaveLoadState) {
+        widget.engine.saveManager.saveState(0);
+      }
       widget.engine.saveManager.flushBatterySave();
       widget.engine.controller.pause();
     } else if (state == AppLifecycleState.resumed && !_paused) {
@@ -134,6 +141,9 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     _autoSaveTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     widget.engine.input.releaseAll();
+    if (widget.settingsService.notifier.value.autoSaveLoadState) {
+      widget.engine.saveManager.saveState(0);
+    }
     widget.engine.saveManager.flushBatterySave();
     widget.engine.controller.unload();
     _focusNode.dispose();

@@ -162,5 +162,20 @@
   "savNotFound": "No battery save (.sav) found for this game yet.",
   "turboA": "TA",
   "turboB": "TB",
-  "showTouchControls": "Show Touch Controls"
+  "showTouchControls": "Show Touch Controls",
+  "autoSaveLoadState": "Auto Quick-Save & Resume",
+  "autoSaveLoadStateDesc": "Automatically save on exit and resume on launch",
+  "aboutTitle": "About & Licenses",
+  "aboutSubtitle": "High-performance GBA / GBC / GB emulator for Android",
+  "corePinnedTitle": "Core Emulation Engine (Pinned)",
+  "otherLicensesTitle": "Frameworks & Libraries",
+  "viewAllLicenses": "View All Package Licenses",
+  "licenseLabel": "License: {license}",
+  "@licenseLabel": {
+    "placeholders": {
+      "license": {
+        "type": "String"
+      }
+    }
+  }
 }

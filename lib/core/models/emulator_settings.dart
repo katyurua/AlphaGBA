@@ -30,6 +30,7 @@ class EmulatorSettings {
   final String gbModel; // 'Autodetect', 'DMG', 'CGB', 'SGB', 'AGB'
   final bool sgbBorders;
   final int autoSaveIntervalSec; // 0 (off), 15, 30, 60
+  final bool autoSaveLoadState; // manual toggle, default false
 
   const EmulatorSettings({
     this.localeCode,
@@ -53,6 +54,7 @@ class EmulatorSettings {
     this.gbModel = 'Autodetect',
     this.sgbBorders = true,
     this.autoSaveIntervalSec = 30,
+    this.autoSaveLoadState = false,
   });
 
   EmulatorSettings copyWith({
@@ -78,6 +80,7 @@ class EmulatorSettings {
     String? gbModel,
     bool? sgbBorders,
     int? autoSaveIntervalSec,
+    bool? autoSaveLoadState,
   }) {
     return EmulatorSettings(
       localeCode: clearLocale ? null : (localeCode ?? this.localeCode),
@@ -104,6 +107,7 @@ class EmulatorSettings {
       gbModel: gbModel ?? this.gbModel,
       sgbBorders: sgbBorders ?? this.sgbBorders,
       autoSaveIntervalSec: autoSaveIntervalSec ?? this.autoSaveIntervalSec,
+      autoSaveLoadState: autoSaveLoadState ?? this.autoSaveLoadState,
     );
   }
 
@@ -143,6 +147,7 @@ class EmulatorSettings {
         'gbModel': gbModel,
         'sgbBorders': sgbBorders,
         'autoSaveIntervalSec': autoSaveIntervalSec,
+        'autoSaveLoadState': autoSaveLoadState,
       };
 
   factory EmulatorSettings.fromJson(Map<String, dynamic> json) {
@@ -175,6 +180,7 @@ class EmulatorSettings {
       sgbBorders: json['sgbBorders'] as bool? ?? true,
       autoSaveIntervalSec:
           (json['autoSaveIntervalSec'] as num?)?.toInt() ?? 30,
+      autoSaveLoadState: json['autoSaveLoadState'] as bool? ?? false,
     );
   }
 }
