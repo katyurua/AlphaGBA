@@ -60,14 +60,11 @@ set(XZ_TOOL_LZMADEC OFF CACHE BOOL "" FORCE)
 set(XZ_TOOL_LZMAINFO OFF CACHE BOOL "" FORCE)
 add_subdirectory("${XZ_DIR}" xz_build EXCLUDE_FROM_ALL)
 
-# 3. libarchive 静态库（支持 zip / 7z / rar / rar5）
-set(LIBLZMA_FOUND TRUE CACHE BOOL "" FORCE)
-set(LIBLZMA_INCLUDE_DIR "${XZ_DIR}/src/liblzma/api" CACHE PATH "" FORCE)
-set(LIBLZMA_INCLUDE_DIRS "${XZ_DIR}/src/liblzma/api" CACHE PATH "" FORCE)
-set(LIBLZMA_LIBRARIES liblzma CACHE STRING "" FORCE)
-set(LIBLZMA_HAS_AUTO_DECODER TRUE CACHE BOOL "" FORCE)
-set(LIBLZMA_HAS_EASY_ENCODER TRUE CACHE BOOL "" FORCE)
-set(LIBLZMA_HAS_LZMA_PRESET TRUE CACHE BOOL "" FORCE)
+# 3. libarchive 静态库（通过自定义 FindLibLZMA.cmake 让 libarchive 正确启用 7z LZMA 解码）
+list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules")
+set(HAVE_LIBLZMA 1 CACHE INTERNAL "" FORCE)
+set(HAVE_LZMA_H 1 CACHE INTERNAL "" FORCE)
+set(HAVE_LZMA_STREAM_ENCODER_MT 1 CACHE INTERNAL "" FORCE)
 
 set(ENABLE_ZLIB ON CACHE BOOL "" FORCE)
 set(ENABLE_LZMA ON CACHE BOOL "" FORCE)
@@ -88,12 +85,6 @@ set(ENABLE_UNZIP OFF CACHE BOOL "" FORCE)
 set(ENABLE_TEST OFF CACHE BOOL "" FORCE)
 set(ENABLE_WERROR OFF CACHE BOOL "" FORCE)
 add_subdirectory("${LIBARCHIVE_DIR}" libarchive_build EXCLUDE_FROM_ALL)
-
-if(TARGET archive_static)
-    target_include_directories(archive_static PRIVATE "${XZ_DIR}/src/liblzma/api")
-    target_compile_definitions(archive_static PRIVATE HAVE_LIBLZMA=1 HAVE_LZMA_H=1)
-    target_link_libraries(archive_static PRIVATE liblzma)
-endif()
 
 add_library(alphagba_native SHARED
     alphagba_core.cpp
