@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import '../../l10n/app_localizations.dart';
 import 'package:path/path.dart' as p;
 
 import '../../core/emulator/emulator_cheat_manager.dart';
@@ -14,6 +13,7 @@ import '../../core/models/rom_entry.dart';
 import '../../core/services/cheat_storage_service.dart';
 import '../../core/services/debug_log_service.dart';
 import '../../core/services/settings_service.dart';
+import '../../l10n/app_localizations.dart';
 import '../theme/controller_skins.dart';
 import '../widgets/virtual_controller.dart';
 import 'settings_screen.dart';
@@ -38,8 +38,10 @@ class EmulatorScreen extends StatefulWidget {
 
 class _EmulatorScreenState extends State<EmulatorScreen>
     with WidgetsBindingObserver {
+  static const List<double> _speedTiers = [1.0, 2.0, 4.0, 8.0, 16.0];
+
   final FocusNode _focusNode = FocusNode();
-  bool _fastForward = false;
+  double _currentSpeed = 1.0;
   bool _paused = false;
   Timer? _autoSaveTimer;
   List<CheatCode> _cheats = [];
@@ -49,10 +51,18 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _startEmulator();
-    _autoSaveTimer = Timer.periodic(
-      const Duration(seconds: 30),
-      (_) => widget.engine.saveManager.flushBatterySave(),
-    );
+    _resetAutoSaveTimer();
+  }
+
+  void _resetAutoSaveTimer() {
+    _autoSaveTimer?.cancel();
+    final sec = widget.settingsService.notifier.value.autoSaveIntervalSec;
+    if (sec > 0) {
+      _autoSaveTimer = Timer.periodic(
+        Duration(seconds: sec),
+        (_) => widget.engine.saveManager.flushBatterySave(),
+      );
+    }
   }
 
   Future<void> _startEmulator() async {
@@ -65,7 +75,9 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       await widget.engine.controller.initialize();
       await widget.engine.audio.setMuted(settings.audioMuted);
       await widget.engine.audio.setVolume(settings.audioVolume);
-      await widget.engine.controller.setSpeedMultiplier(1.0);
+      await widget.engine.controller
+          .applyCoreOptions(settings.toCoreOptionsMap());
+      await widget.engine.controller.setSpeedMultiplier(_currentSpeed);
 
       final ok = await widget.engine.controller.loadRom(
         romPath: widget.rom.romPath,
@@ -177,12 +189,10 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     return null;
   }
 
-  Future<void> _toggleFastForward() async {
-    final target = _fastForward
-        ? 1.0
-        : widget.settingsService.notifier.value.fastForwardSpeed;
-    await widget.engine.controller.setSpeedMultiplier(target);
-    setState(() => _fastForward = !_fastForward);
+  Future<void> _selectSpeed(double speed) async {
+    if (_currentSpeed == speed) return;
+    setState(() => _currentSpeed = speed);
+    await widget.engine.controller.setSpeedMultiplier(speed);
   }
 
   Future<void> _togglePause() async {
@@ -412,19 +422,22 @@ class _EmulatorScreenState extends State<EmulatorScreen>
           },
         );
 
+        final speedBar = _SpeedSelectorBar(
+          tiers: _speedTiers,
+          currentSpeed: _currentSpeed,
+          onSelected: _selectSpeed,
+        );
+
         final hudBar = _QuickHudBar(
-          fastForward: _fastForward,
-          fastForwardTarget: settings.fastForwardSpeed,
           paused: _paused,
           showFps: settings.showFps,
           metricsStream: widget.engine.controller.metricsStream,
           onBack: () => Navigator.of(context).pop(),
-          onToggleFastForward: _toggleFastForward,
           onTogglePause: _togglePause,
           onSaveStates: _openSaveStatesSheet,
           onCheats: _openCheatsSheet,
-          onSettings: () {
-            Navigator.of(context).push(
+          onSettings: () async {
+            await Navigator.of(context).push(
               MaterialPageRoute<void>(
                 builder: (_) => SettingsScreen(
                   settingsService: widget.settingsService,
@@ -432,6 +445,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                 ),
               ),
             );
+            _resetAutoSaveTimer();
           },
           l10n: l10n,
         );
@@ -447,13 +461,22 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                   ? Stack(
                       children: [
                         Center(
-                          child: Container(
-                            padding: const EdgeInsets.all(6),
-                            decoration: BoxDecoration(
-                              color: palette.bezelColor,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: screenWidget,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Container(
+                                  padding: const EdgeInsets.all(6),
+                                  decoration: BoxDecoration(
+                                    color: palette.bezelColor,
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: screenWidget,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              speedBar,
+                            ],
                           ),
                         ),
                         Positioned.fill(
@@ -472,11 +495,11 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                         hudBar,
                         ConstrainedBox(
                           constraints: BoxConstraints(
-                            maxHeight: MediaQuery.of(context).size.height * 0.45,
+                            maxHeight:
+                                MediaQuery.of(context).size.height * 0.42,
                           ),
                           child: Container(
-                            margin: const EdgeInsets.symmetric(
-                                horizontal: 12, vertical: 6),
+                            margin: const EdgeInsets.fromLTRB(12, 4, 12, 6),
                             padding: const EdgeInsets.all(8),
                             decoration: BoxDecoration(
                               color: palette.bezelColor,
@@ -484,6 +507,11 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                             ),
                             child: Center(child: screenWidget),
                           ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 16, vertical: 2),
+                          child: speedBar,
                         ),
                         Expanded(
                           child: VirtualController(
@@ -503,14 +531,70 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   }
 }
 
+class _SpeedSelectorBar extends StatelessWidget {
+  final List<double> tiers;
+  final double currentSpeed;
+  final ValueChanged<double> onSelected;
+
+  const _SpeedSelectorBar({
+    required this.tiers,
+    required this.currentSpeed,
+    required this.onSelected,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 36,
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.42),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.14),
+          width: 1,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: tiers.map((speed) {
+          final selected = (currentSpeed - speed).abs() < 0.01;
+          return Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => onSelected(speed),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: selected
+                      ? Colors.amberAccent.withValues(alpha: 0.92)
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(15),
+                ),
+                child: Text(
+                  'X${speed.toInt()}',
+                  style: TextStyle(
+                    color: selected ? Colors.black87 : Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.4,
+                  ),
+                ),
+              ),
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+}
+
 class _QuickHudBar extends StatelessWidget {
-  final bool fastForward;
-  final double fastForwardTarget;
   final bool paused;
   final bool showFps;
   final Stream<EmulatorMetrics> metricsStream;
   final VoidCallback onBack;
-  final VoidCallback onToggleFastForward;
   final VoidCallback onTogglePause;
   final VoidCallback onSaveStates;
   final VoidCallback onCheats;
@@ -518,13 +602,10 @@ class _QuickHudBar extends StatelessWidget {
   final AppLocalizations l10n;
 
   const _QuickHudBar({
-    required this.fastForward,
-    required this.fastForwardTarget,
     required this.paused,
     required this.showFps,
     required this.metricsStream,
     required this.onBack,
-    required this.onToggleFastForward,
     required this.onTogglePause,
     required this.onSaveStates,
     required this.onCheats,
@@ -567,14 +648,6 @@ class _QuickHudBar extends StatelessWidget {
               },
             ),
           const Spacer(),
-          IconButton(
-            icon: Icon(
-              fastForward ? Icons.fast_forward : Icons.fast_forward_outlined,
-              color: fastForward ? Colors.amberAccent : Colors.white,
-            ),
-            tooltip: l10n.speedMultiplier(fastForwardTarget.toStringAsFixed(0)),
-            onPressed: onToggleFastForward,
-          ),
           IconButton(
             icon: Icon(
               paused ? Icons.play_arrow_rounded : Icons.pause_rounded,

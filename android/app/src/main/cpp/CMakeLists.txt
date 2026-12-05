@@ -4,7 +4,7 @@ project(alphagba_native LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# mGBA 核心编译选项：编译为 Android 可加载的 libmgba.so 动态库，关闭桌面端与冗余依赖
+# mGBA 核心编译选项：仅构建 libmgba 动态库，关闭桌面端与冗余依赖以极致精简体积与提升性能
 set(BUILD_SHARED ON CACHE BOOL "" FORCE)
 set(BUILD_STATIC OFF CACHE BOOL "" FORCE)
 set(BUILD_QT OFF CACHE BOOL "" FORCE)
@@ -42,15 +42,6 @@ endif()
 set(LIBMGBA_ONLY ON)
 add_subdirectory("${MGBA_DIR}" mgba_build EXCLUDE_FROM_ALL)
 
-# 清除 VERSION / SOVERSION，生成无版本号后缀的 libmgba.so，确保 Android APK 打包与动态加载正常
-if(TARGET mgba)
-    set_target_properties(mgba PROPERTIES
-        VERSION ""
-        SOVERSION ""
-        NO_SONAME ON
-    )
-endif()
-
 add_library(alphagba_native SHARED
     alphagba_core.cpp
 )
@@ -70,6 +61,8 @@ target_link_libraries(alphagba_native PRIVATE
     mgba
     android
     aaudio
+    EGL
+    GLESv2
     log
     z
 )

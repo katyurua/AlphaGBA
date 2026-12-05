@@ -24,6 +24,11 @@
   "cancel": "取消",
   "confirm": "确定",
   "settingsTitle": "设置",
+  "sectionGeneral": "通用与操控",
+  "sectionVideo": "视频与显示",
+  "sectionAudio": "音频设置",
+  "sectionEmulation": "mGBA 核心与性能",
+  "sectionHardware": "GB / GBC 硬件与存档",
   "language": "语言",
   "languageSystem": "跟随系统",
   "languageEn": "English",
@@ -45,9 +50,35 @@
   },
   "audioMuted": "静音",
   "audioVolume": "音量",
+  "muteDuringFastForward": "快进时自动静音",
+  "audioBufferSize": "音频缓冲区大小",
+  "audioSampleRate": "音频采样率",
   "hapticFeedback": "按键震动反馈",
   "showFps": "显示帧率与倍速",
   "pixelFilter": "像素点对点锐利缩放",
+  "interframeBlending": "帧间混合 (Interframe Blending)",
+  "interframeBlendingDesc": "减轻 GBA/GB 液晶残影与闪烁",
+  "frameskip": "跳帧数 (Frameskip)",
+  "frameskipOff": "关闭 (0)",
+  "skipBios": "跳过 BIOS 开机画面",
+  "idleOptimization": "空闲循环优化",
+  "idleOptDetect": "自动检测",
+  "idleOptRemove": "强制移除",
+  "idleOptIgnore": "关闭",
+  "allowOpposingDirections": "允许同时按下相反方向键",
+  "gbModel": "Game Boy 模拟机型",
+  "gbModelAuto": "自动识别",
+  "sgbBorders": "Super Game Boy 边框",
+  "autoSaveInterval": "卡带自动存档间隔",
+  "autoSaveOff": "关闭",
+  "secondsValue": "{sec} 秒",
+  "@secondsValue": {
+    "placeholders": {
+      "sec": {
+        "type": "int"
+      }
+    }
+  },
   "saveStates": "即时存档",
   "saveSlot": "存档位 {slot}",
   "@saveSlot": {

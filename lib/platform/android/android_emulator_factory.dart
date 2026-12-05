@@ -209,6 +209,14 @@ class AndroidMgbaController implements EmulatorController {
   }
 
   @override
+  Future<void> applyCoreOptions(Map<String, dynamic> options) async {
+    await NativeBridge.methodChannel.invokeMethod<void>(
+      'applyCoreOptions',
+      options,
+    );
+  }
+
+  @override
   Future<void> dispose() async {
     await unload();
     await _statusCtrl.close();

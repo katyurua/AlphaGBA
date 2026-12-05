@@ -12,12 +12,15 @@ import io.flutter.view.TextureRegistry
 class MainActivity : FlutterActivity() {
     companion object {
         init {
-            System.loadLibrary("mgba")
+            // mGBA is linked statically/bundled with libalphagba_native.so;
+            // loading a missing standalone library throws UnsatisfiedLinkError.
             System.loadLibrary("alphagba_native")
         }
     }
 
     private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
+    private var textureWidth = 240
+    private var textureHeight = 160
     private var metricsSink: EventChannel.EventSink? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var metricsRunnable: Runnable? = null
@@ -42,6 +45,19 @@ class MainActivity : FlutterActivity() {
     private external fun nativeGetMetrics(): DoubleArray
     private external fun nativeGetLogs(): String
     private external fun nativeClearLogs()
+    private external fun nativeApplyCoreOptions(
+        interframeBlending: Boolean,
+        frameskip: Int,
+        skipBios: Boolean,
+        idleOptimization: String,
+        allowOpposingDirections: Boolean,
+        muteDuringFastForward: Boolean,
+        audioBufferSize: Int,
+        audioSampleRate: Int,
+        gbModel: String,
+        sgbBorders: Boolean,
+        crispPixelFilter: Boolean
+    )
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -54,14 +70,14 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "createTexture" -> {
-                        val width = call.argument<Int>("width") ?: 240
-                        val height = call.argument<Int>("height") ?: 160
+                        textureWidth = call.argument<Int>("width") ?: 240
+                        textureHeight = call.argument<Int>("height") ?: 160
                         surfaceProducer?.release()
                         val producer = flutterEngine.renderer.createSurfaceProducer()
-                        producer.setSize(width, height)
+                        producer.setSize(textureWidth, textureHeight)
                         producer.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
                             override fun onSurfaceAvailable() {
-                                nativeSetSurface(producer.surface, width, height)
+                                nativeSetSurface(producer.surface, textureWidth, textureHeight)
                             }
 
                             override fun onSurfaceCleanup() {
@@ -69,15 +85,15 @@ class MainActivity : FlutterActivity() {
                             }
                         })
                         surfaceProducer = producer
-                        nativeSetSurface(producer.surface, width, height)
+                        nativeSetSurface(producer.surface, textureWidth, textureHeight)
                         result.success(producer.id())
                     }
                     "resizeTexture" -> {
-                        val width = call.argument<Int>("width") ?: 240
-                        val height = call.argument<Int>("height") ?: 160
+                        textureWidth = call.argument<Int>("width") ?: 240
+                        textureHeight = call.argument<Int>("height") ?: 160
                         surfaceProducer?.let { producer ->
-                            producer.setSize(width, height)
-                            nativeSetSurface(producer.surface, width, height)
+                            producer.setSize(textureWidth, textureHeight)
+                            nativeSetSurface(producer.surface, textureWidth, textureHeight)
                         }
                         result.success(null)
                     }
@@ -166,6 +182,22 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "getLogs" -> result.success(nativeGetLogs())
+                    "applyCoreOptions" -> {
+                        nativeApplyCoreOptions(
+                            call.argument<Boolean>("interframeBlending") ?: false,
+                            call.argument<Int>("frameskip") ?: 0,
+                            call.argument<Boolean>("skipBios") ?: true,
+                            call.argument<String>("idleOptimization") ?: "detect",
+                            call.argument<Boolean>("allowOpposingDirections") ?: false,
+                            call.argument<Boolean>("muteDuringFastForward") ?: false,
+                            call.argument<Int>("audioBufferSize") ?: 2048,
+                            call.argument<Int>("audioSampleRate") ?: 48000,
+                            call.argument<String>("gbModel") ?: "Autodetect",
+                            call.argument<Boolean>("sgbBorders") ?: true,
+                            call.argument<Boolean>("crispPixelFilter") ?: true
+                        )
+                        result.success(null)
+                    }
                     "clearLogs" -> {
                         nativeClearLogs()
                         result.success(null)

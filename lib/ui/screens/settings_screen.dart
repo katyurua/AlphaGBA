@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
-import '../../l10n/app_localizations.dart';
 
 import '../../core/emulator/emulator_engine.dart';
 import '../../core/models/emulator_settings.dart';
 import '../../core/services/settings_service.dart';
+import '../../l10n/app_localizations.dart';
 import '../theme/controller_skins.dart';
 import 'debug_logs_screen.dart';
 
@@ -32,6 +32,11 @@ class SettingsScreen extends StatelessWidget {
     }
   }
 
+  Future<void> _updateAndSync(EmulatorSettings next) async {
+    await settingsService.update(next);
+    await engine.controller.applyCoreOptions(next.toCoreOptionsMap());
+  }
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
@@ -42,6 +47,7 @@ class SettingsScreen extends StatelessWidget {
         builder: (context, settings, _) {
           return ListView(
             children: [
+              _SectionHeader(title: l10n.sectionGeneral),
               ListTile(
                 leading: const Icon(Icons.language_rounded),
                 title: Text(l10n.language),
@@ -71,7 +77,6 @@ class SettingsScreen extends StatelessWidget {
                   },
                 ),
               ),
-              const Divider(height: 1),
               ListTile(
                 leading: const Icon(Icons.palette_rounded),
                 title: Text(l10n.controllerSkin),
@@ -97,26 +102,46 @@ class SettingsScreen extends StatelessWidget {
                   }).toList(),
                 ),
               ),
-              const Divider(height: 1),
-              ListTile(
-                leading: const Icon(Icons.speed_rounded),
-                title: Text(l10n.fastForwardSpeed),
-                trailing: DropdownButton<double>(
-                  value: settings.fastForwardSpeed,
-                  underline: const SizedBox.shrink(),
-                  items: const [2.0, 3.0, 5.0, 10.0, 16.0]
-                      .map((s) => DropdownMenuItem(
-                            value: s,
-                            child: Text('${s.toStringAsFixed(0)}x'),
-                          ))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v == null) return;
-                    settingsService
-                        .update(settings.copyWith(fastForwardSpeed: v));
-                  },
-                ),
+              SwitchListTile(
+                secondary: const Icon(Icons.vibration_rounded),
+                title: Text(l10n.hapticFeedback),
+                value: settings.hapticFeedback,
+                onChanged: (v) => settingsService
+                    .update(settings.copyWith(hapticFeedback: v)),
               ),
+              SwitchListTile(
+                secondary: const Icon(Icons.gamepad_rounded),
+                title: Text(l10n.allowOpposingDirections),
+                value: settings.allowOpposingDirections,
+                onChanged: (v) => _updateAndSync(
+                    settings.copyWith(allowOpposingDirections: v)),
+              ),
+              const Divider(height: 1),
+              _SectionHeader(title: l10n.sectionVideo),
+              SwitchListTile(
+                secondary: const Icon(Icons.monitor_heart_rounded),
+                title: Text(l10n.showFps),
+                value: settings.showFps,
+                onChanged: (v) =>
+                    settingsService.update(settings.copyWith(showFps: v)),
+              ),
+              SwitchListTile(
+                secondary: const Icon(Icons.grid_on_rounded),
+                title: Text(l10n.pixelFilter),
+                value: settings.crispPixelFilter,
+                onChanged: (v) =>
+                    _updateAndSync(settings.copyWith(crispPixelFilter: v)),
+              ),
+              SwitchListTile(
+                secondary: const Icon(Icons.layers_rounded),
+                title: Text(l10n.interframeBlending),
+                subtitle: Text(l10n.interframeBlendingDesc),
+                value: settings.interframeBlending,
+                onChanged: (v) =>
+                    _updateAndSync(settings.copyWith(interframeBlending: v)),
+              ),
+              const Divider(height: 1),
+              _SectionHeader(title: l10n.sectionAudio),
               SwitchListTile(
                 secondary: const Icon(Icons.volume_off_rounded),
                 title: Text(l10n.audioMuted),
@@ -142,25 +167,142 @@ class SettingsScreen extends StatelessWidget {
                 ),
               ),
               SwitchListTile(
-                secondary: const Icon(Icons.vibration_rounded),
-                title: Text(l10n.hapticFeedback),
-                value: settings.hapticFeedback,
-                onChanged: (v) => settingsService
-                    .update(settings.copyWith(hapticFeedback: v)),
-              ),
-              SwitchListTile(
-                secondary: const Icon(Icons.monitor_heart_rounded),
-                title: Text(l10n.showFps),
-                value: settings.showFps,
+                secondary: const Icon(Icons.fast_forward_rounded),
+                title: Text(l10n.muteDuringFastForward),
+                value: settings.muteDuringFastForward,
                 onChanged: (v) =>
-                    settingsService.update(settings.copyWith(showFps: v)),
+                    _updateAndSync(settings.copyWith(muteDuringFastForward: v)),
+              ),
+              ListTile(
+                leading: const Icon(Icons.memory_rounded),
+                title: Text(l10n.audioBufferSize),
+                trailing: DropdownButton<int>(
+                  value: settings.audioBufferSize,
+                  underline: const SizedBox.shrink(),
+                  items: const [512, 1024, 2048, 4096]
+                      .map((v) => DropdownMenuItem(value: v, child: Text('$v')))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) {
+                      _updateAndSync(settings.copyWith(audioBufferSize: v));
+                    }
+                  },
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.graphic_eq_rounded),
+                title: Text(l10n.audioSampleRate),
+                trailing: DropdownButton<int>(
+                  value: settings.audioSampleRate,
+                  underline: const SizedBox.shrink(),
+                  items: const [32768, 44100, 48000]
+                      .map((v) =>
+                          DropdownMenuItem(value: v, child: Text('$v Hz')))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) {
+                      _updateAndSync(settings.copyWith(audioSampleRate: v));
+                    }
+                  },
+                ),
+              ),
+              const Divider(height: 1),
+              _SectionHeader(title: l10n.sectionEmulation),
+              ListTile(
+                leading: const Icon(Icons.skip_next_rounded),
+                title: Text(l10n.frameskip),
+                trailing: DropdownButton<int>(
+                  value: settings.frameskip,
+                  underline: const SizedBox.shrink(),
+                  items: [
+                    DropdownMenuItem(value: 0, child: Text(l10n.frameskipOff)),
+                    for (final f in [1, 2, 3, 4])
+                      DropdownMenuItem(value: f, child: Text('$f')),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) {
+                      _updateAndSync(settings.copyWith(frameskip: v));
+                    }
+                  },
+                ),
               ),
               SwitchListTile(
-                secondary: const Icon(Icons.grid_on_rounded),
-                title: Text(l10n.pixelFilter),
-                value: settings.crispPixelFilter,
-                onChanged: (v) => settingsService
-                    .update(settings.copyWith(crispPixelFilter: v)),
+                secondary: const Icon(Icons.flash_on_rounded),
+                title: Text(l10n.skipBios),
+                value: settings.skipBios,
+                onChanged: (v) =>
+                    _updateAndSync(settings.copyWith(skipBios: v)),
+              ),
+              ListTile(
+                leading: const Icon(Icons.speed_rounded),
+                title: Text(l10n.idleOptimization),
+                trailing: DropdownButton<String>(
+                  value: settings.idleOptimization,
+                  underline: const SizedBox.shrink(),
+                  items: [
+                    DropdownMenuItem(
+                        value: 'detect', child: Text(l10n.idleOptDetect)),
+                    DropdownMenuItem(
+                        value: 'remove', child: Text(l10n.idleOptRemove)),
+                    DropdownMenuItem(
+                        value: 'ignore', child: Text(l10n.idleOptIgnore)),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) {
+                      _updateAndSync(settings.copyWith(idleOptimization: v));
+                    }
+                  },
+                ),
+              ),
+              const Divider(height: 1),
+              _SectionHeader(title: l10n.sectionHardware),
+              ListTile(
+                leading: const Icon(Icons.devices_rounded),
+                title: Text(l10n.gbModel),
+                trailing: DropdownButton<String>(
+                  value: settings.gbModel,
+                  underline: const SizedBox.shrink(),
+                  items: [
+                    DropdownMenuItem(
+                        value: 'Autodetect', child: Text(l10n.gbModelAuto)),
+                    const DropdownMenuItem(value: 'DMG', child: Text('DMG')),
+                    const DropdownMenuItem(value: 'CGB', child: Text('CGB')),
+                    const DropdownMenuItem(value: 'SGB', child: Text('SGB')),
+                    const DropdownMenuItem(value: 'AGB', child: Text('AGB')),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) {
+                      _updateAndSync(settings.copyWith(gbModel: v));
+                    }
+                  },
+                ),
+              ),
+              SwitchListTile(
+                secondary: const Icon(Icons.crop_free_rounded),
+                title: Text(l10n.sgbBorders),
+                value: settings.sgbBorders,
+                onChanged: (v) =>
+                    _updateAndSync(settings.copyWith(sgbBorders: v)),
+              ),
+              ListTile(
+                leading: const Icon(Icons.save_as_rounded),
+                title: Text(l10n.autoSaveInterval),
+                trailing: DropdownButton<int>(
+                  value: settings.autoSaveIntervalSec,
+                  underline: const SizedBox.shrink(),
+                  items: [
+                    DropdownMenuItem(value: 0, child: Text(l10n.autoSaveOff)),
+                    for (final sec in [15, 30, 60])
+                      DropdownMenuItem(
+                          value: sec, child: Text(l10n.secondsValue(sec))),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) {
+                      settingsService
+                          .update(settings.copyWith(autoSaveIntervalSec: v));
+                    }
+                  },
+                ),
               ),
               const Divider(height: 1),
               ListTile(
@@ -176,6 +318,25 @@ class SettingsScreen extends StatelessWidget {
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+class _SectionHeader extends StatelessWidget {
+  final String title;
+  const _SectionHeader({required this.title});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+      child: Text(
+        title,
+        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+              color: Theme.of(context).colorScheme.primary,
+              fontWeight: FontWeight.w700,
+            ),
       ),
     );
   }

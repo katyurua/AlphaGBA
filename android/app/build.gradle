@@ -40,9 +40,18 @@ android {
         }
     }
 
+    signingConfigs {
+        release {
+            storeFile file("alphagba-alpha.jks")
+            storePassword "alphagba_alpha_key"
+            keyAlias "alphagba"
+            keyPassword "alphagba_alpha_key"
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.debug
+            signingConfig = signingConfigs.release
             minifyEnabled = false
             shrinkResources = false
         }

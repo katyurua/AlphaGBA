@@ -36,5 +36,6 @@ abstract class EmulatorController {
   Future<void> reset();
   Future<void> unload();
   Future<void> setSpeedMultiplier(double multiplier);
+  Future<void> applyCoreOptions(Map<String, dynamic> options);
   Future<void> dispose();
 }

@@ -24,6 +24,11 @@
   "cancel": "Cancel",
   "confirm": "Confirm",
   "settingsTitle": "Settings",
+  "sectionGeneral": "General & Controls",
+  "sectionVideo": "Video & Display",
+  "sectionAudio": "Audio",
+  "sectionEmulation": "mGBA Core & Performance",
+  "sectionHardware": "GB / GBC Hardware & Saves",
   "language": "Language",
   "languageSystem": "Follow System",
   "languageEn": "English",
@@ -45,9 +50,35 @@
   },
   "audioMuted": "Mute Audio",
   "audioVolume": "Audio Volume",
+  "muteDuringFastForward": "Mute During Fast-Forward",
+  "audioBufferSize": "Audio Buffer Size",
+  "audioSampleRate": "Audio Sample Rate",
   "hapticFeedback": "Haptic Feedback",
   "showFps": "Show FPS & Speed",
   "pixelFilter": "Crisp Pixel Scaling",
+  "interframeBlending": "Interframe Blending",
+  "interframeBlendingDesc": "Reduces LCD flicker and ghosting",
+  "frameskip": "Frameskip",
+  "frameskipOff": "Off (0)",
+  "skipBios": "Skip BIOS Intro",
+  "idleOptimization": "Idle Loop Optimization",
+  "idleOptDetect": "Auto Detect",
+  "idleOptRemove": "Force Remove",
+  "idleOptIgnore": "Disabled",
+  "allowOpposingDirections": "Allow Opposing D-Pad Directions",
+  "gbModel": "Game Boy Model",
+  "gbModelAuto": "Autodetect",
+  "sgbBorders": "Super Game Boy Borders",
+  "autoSaveInterval": "Auto-Save Battery Interval",
+  "autoSaveOff": "Off",
+  "secondsValue": "{sec}s",
+  "@secondsValue": {
+    "placeholders": {
+      "sec": {
+        "type": "int"
+      }
+    }
+  },
   "saveStates": "Save States",
   "saveSlot": "Slot {slot}",
   "@saveSlot": {
