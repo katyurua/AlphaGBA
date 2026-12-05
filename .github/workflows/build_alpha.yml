@@ -45,12 +45,9 @@ jobs:
           yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
           "$SDK_MANAGER" "platform-tools" "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Fetch mGBA core source
+      - name: Fetch native C/C++ dependencies (mGBA, xz, libarchive)
         run: |
-          mkdir -p android/app/src/main/cpp/third_party
-          if [ ! -d "android/app/src/main/cpp/third_party/mgba" ]; then
-            git clone --depth 1 --branch 0.10.3 https://github.com/mgba-emu/mgba.git android/app/src/main/cpp/third_party/mgba
-          fi
+          bash scripts/fetch_mgba.sh
 
       - name: Install Dart dependencies & generate l10n
         run: |
