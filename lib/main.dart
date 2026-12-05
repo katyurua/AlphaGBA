@@ -16,6 +16,7 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   final debugLog = DebugLogService.instance;
+  await debugLog.initPersistence();
   FlutterError.onError = (details) {
     debugLog.error(
       '${details.exceptionAsString()}\n${details.stack ?? ''}',

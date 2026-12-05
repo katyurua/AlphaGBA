@@ -8,6 +8,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -91,6 +92,7 @@ class MainActivity : FlutterActivity() {
     private external fun nativeClearCheats()
     private external fun nativeAddCheat(name: String, code: String)
     private external fun nativeGetMetrics(): DoubleArray
+    private external fun nativeSetLogPath(path: String)
     private external fun nativeGetLogs(): String
     private external fun nativeClearLogs()
     private external fun nativeExtractArchive(archivePath: String, destDir: String): Array<String>
@@ -110,6 +112,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        nativeSetLogPath(File(filesDir, "alphagba_native.log").absolutePath)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.alphagba.emu/core")
             .setMethodCallHandler { call, result ->

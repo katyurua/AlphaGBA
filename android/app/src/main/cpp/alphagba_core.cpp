@@ -8,7 +8,9 @@
 #include <cctype>
 #include <cerrno>
 #include <jni.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -49,10 +51,127 @@ extern "C" {
 namespace {
 
 constexpr size_t kMaxLogLines = 800;
+constexpr size_t kMaxLogFileBytes = 512 * 1024;
 std::mutex g_logMutex;
 std::deque<std::string> g_logLines;
+std::string g_logFilePath;
+FILE* g_logFile = nullptr;
+int g_logFd = -1;
+bool g_crashHandlerInstalled = false;
+struct sigaction g_oldSigSegv{};
+struct sigaction g_oldSigAbrt{};
+struct sigaction g_oldSigBus{};
+struct sigaction g_oldSigFpe{};
 
-// 同时写入 logcat 与内存环形缓冲区，应用内“调试日志”页面可直接读取。
+void crashSignalHandler(int sig, siginfo_t* info, void* ucontext) {
+    if (g_logFd >= 0) {
+        const char* name = "UNKNOWN";
+        if (sig == SIGSEGV) name = "SIGSEGV";
+        else if (sig == SIGABRT) name = "SIGABRT";
+        else if (sig == SIGBUS) name = "SIGBUS";
+        else if (sig == SIGFPE) name = "SIGFPE";
+        char buf[160];
+        int len = std::snprintf(
+            buf,
+            sizeof(buf),
+            "00:00:00.000 E [Crash] FATAL NATIVE SIGNAL %d (%s) addr=%p\n",
+            sig,
+            name,
+            info ? info->si_addr : nullptr);
+        if (len > 0) {
+            (void)write(g_logFd, buf, static_cast<size_t>(len));
+            fsync(g_logFd);
+        }
+    }
+    struct sigaction* oldAct = nullptr;
+    if (sig == SIGSEGV) oldAct = &g_oldSigSegv;
+    else if (sig == SIGABRT) oldAct = &g_oldSigAbrt;
+    else if (sig == SIGBUS) oldAct = &g_oldSigBus;
+    else if (sig == SIGFPE) oldAct = &g_oldSigFpe;
+    if (oldAct && oldAct->sa_handler != SIG_DFL && oldAct->sa_handler != SIG_IGN) {
+        sigaction(sig, oldAct, nullptr);
+    } else {
+        signal(sig, SIG_DFL);
+    }
+    raise(sig);
+}
+
+void installCrashHandler() {
+    if (g_crashHandlerInstalled) return;
+    g_crashHandlerInstalled = true;
+    struct sigaction sa{};
+    sa.sa_sigaction = crashSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigaction(SIGSEGV, &sa, &g_oldSigSegv);
+    sigaction(SIGABRT, &sa, &g_oldSigAbrt);
+    sigaction(SIGBUS, &sa, &g_oldSigBus);
+    sigaction(SIGFPE, &sa, &g_oldSigFpe);
+}
+
+void initLogFileLocked(const std::string& path) {
+    if (g_logFile) {
+        std::fclose(g_logFile);
+        g_logFile = nullptr;
+        g_logFd = -1;
+    }
+    g_logFilePath = path;
+    if (path.empty()) return;
+
+    // 读取历史持久化日志（包括上次闪退前最后写入的记录）
+    FILE* rf = std::fopen(path.c_str(), "rb");
+    if (rf) {
+        std::fseek(rf, 0, SEEK_END);
+        long sz = std::ftell(rf);
+        if (sz > static_cast<long>(kMaxLogFileBytes)) {
+            std::fseek(rf, sz - static_cast<long>(kMaxLogFileBytes / 2), SEEK_SET);
+            // 跳过半行
+            int ch;
+            while ((ch = std::fgetc(rf)) != EOF && ch != '\n') {}
+        } else {
+            std::fseek(rf, 0, SEEK_SET);
+        }
+        std::deque<std::string> restored;
+        char lineBuf[1024];
+        while (std::fgets(lineBuf, sizeof(lineBuf), rf)) {
+            size_t len = std::strlen(lineBuf);
+            while (len > 0 && (lineBuf[len - 1] == '\n' || lineBuf[len - 1] == '\r')) {
+                lineBuf[--len] = '\0';
+            }
+            if (len > 0) {
+                restored.emplace_back(lineBuf);
+                if (restored.size() > kMaxLogLines) {
+                    restored.pop_front();
+                }
+            }
+        }
+        std::fclose(rf);
+        if (sz > static_cast<long>(kMaxLogFileBytes)) {
+            FILE* wf = std::fopen(path.c_str(), "wb");
+            if (wf) {
+                for (const auto& l : restored) {
+                    std::fwrite(l.data(), 1, l.size(), wf);
+                    std::fputc('\n', wf);
+                }
+                std::fclose(wf);
+            }
+        }
+        for (auto& l : restored) {
+            g_logLines.push_back(std::move(l));
+            if (g_logLines.size() > kMaxLogLines) {
+                g_logLines.pop_front();
+            }
+        }
+    }
+
+    g_logFile = std::fopen(path.c_str(), "ab");
+    if (g_logFile) {
+        g_logFd = fileno(g_logFile);
+    }
+    installCrashHandler();
+}
+
+// 同时写入 logcat、内存环形缓冲区与持久化日志文件，闪退后重启仍可查看。
 void logMessage(int priority, const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
@@ -102,6 +221,11 @@ void logMessage(int priority, const char* fmt, ...) {
     if (g_logLines.size() > kMaxLogLines) {
         g_logLines.pop_front();
     }
+    if (g_logFile) {
+        std::fwrite(line, 1, std::strlen(line), g_logFile);
+        std::fputc('\n', g_logFile);
+        std::fflush(g_logFile);
+    }
 }
 
 } // namespace
@@ -144,6 +268,7 @@ struct CoreSlot {
     std::string saveDir;
     std::string romBase;
     std::atomic<int> pendingThumbSlot{0};
+    int lastSioMode = -1;
     std::atomic<bool> loggedFirstAudio{false};
     std::atomic<bool> loggedAudioDiag{false};
 
@@ -190,7 +315,10 @@ struct LockstepCoordinator {
     bool active = false;
     bool isGba = true;
     std::atomic<bool> aborted{false};
-    int32_t cycleBalance[2] = {0, 0};
+    int64_t totalCycles[2] = {0, 0};
+    int waitingCount = 0;
+    uint64_t signalSeq = 0;
+    std::atomic<bool> loggedFirstSync{false};
 
     struct GBASIOLockstep gba{};
     struct GBASIOLockstepNode gbaNodes[2]{};
@@ -201,44 +329,83 @@ struct LockstepCoordinator {
 
 LockstepCoordinator g_lockstep;
 
-bool lockstepSignal(struct mLockstep* /*lockstep*/, unsigned /*mask*/) {
-    std::lock_guard<std::mutex> lock(g_lockstep.mutex);
-    g_lockstep.cv.notify_all();
-    return true;
-}
-
-bool lockstepWait(struct mLockstep* lockstep, unsigned /*mask*/) {
-    std::unique_lock<std::mutex> lock(g_lockstep.mutex);
-    while (!g_lockstep.aborted.load(std::memory_order_acquire) &&
-           lockstep->transferActive &&
+inline bool bothSlotsActive() {
+    return !g_lockstep.aborted.load(std::memory_order_acquire) &&
            g_rt.slots[0].running.load(std::memory_order_acquire) &&
            g_rt.slots[1].running.load(std::memory_order_acquire) &&
            !g_rt.slots[0].paused.load(std::memory_order_acquire) &&
-           !g_rt.slots[1].paused.load(std::memory_order_acquire)) {
-        g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(4));
+           !g_rt.slots[1].paused.load(std::memory_order_acquire);
+}
+
+bool lockstepSignal(struct mLockstep* lockstep, unsigned /*mask*/) {
+    std::unique_lock<std::mutex> lock(g_lockstep.mutex);
+    const uint64_t seq = g_lockstep.signalSeq + 1;
+    if (seq <= 10 || (seq % 500) == 0) {
+        LOGD("Lockstep signal#%llu: attached=%d transferActive=%d waitCnt=%d cyc=(%lld,%lld)",
+             static_cast<unsigned long long>(seq),
+             lockstep ? lockstep->attached : -1,
+             lockstep ? lockstep->transferActive : -1,
+             g_lockstep.waitingCount,
+             static_cast<long long>(g_lockstep.totalCycles[0]),
+             static_cast<long long>(g_lockstep.totalCycles[1]));
+    }
+    if (lockstep && lockstep->transferActive && lockstep->attached > 1) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
+        while (bothSlotsActive() &&
+               g_lockstep.waitingCount == 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(1));
+        }
+    }
+    ++g_lockstep.signalSeq;
+    g_lockstep.cv.notify_all();
+    return !g_lockstep.aborted.load(std::memory_order_acquire);
+}
+
+bool lockstepWait(struct mLockstep* lockstep, unsigned mask) {
+    std::unique_lock<std::mutex> lock(g_lockstep.mutex);
+    const uint64_t startSeq = g_lockstep.signalSeq;
+    ++g_lockstep.waitingCount;
+    if (startSeq < 10) {
+        LOGD("Lockstep wait enter: mask=0x%x transferActive=%d waitCnt=%d seq=%llu",
+             mask,
+             lockstep ? lockstep->transferActive : -1,
+             g_lockstep.waitingCount,
+             static_cast<unsigned long long>(startSeq));
+    }
+    g_lockstep.cv.notify_all();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
+    while (bothSlotsActive() &&
+           g_lockstep.signalSeq == startSeq &&
+           (!lockstep || lockstep->transferActive) &&
+           std::chrono::steady_clock::now() < deadline) {
+        g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(1));
+    }
+    const bool timedOut = (std::chrono::steady_clock::now() >= deadline && g_lockstep.signalSeq == startSeq);
+    --g_lockstep.waitingCount;
+    if (timedOut) {
+        LOGW("Lockstep wait timeout: mask=0x%x seq=%llu", mask, static_cast<unsigned long long>(startSeq));
     }
     return !g_lockstep.aborted.load(std::memory_order_acquire);
 }
 
-void lockstepAddCycles(struct mLockstep* /*lockstep*/, int id, int32_t cycles) {
+void lockstepAddCycles(struct mLockstep* /*lockstep*/, int id, int32_t /*cycles*/) {
     if (id < 0 || id >= 2) return;
     std::lock_guard<std::mutex> lock(g_lockstep.mutex);
-    g_lockstep.cycleBalance[id] += cycles;
     g_lockstep.cv.notify_all();
 }
 
 int32_t lockstepUseCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
     if (id < 0 || id >= 2) return cycles;
     std::unique_lock<std::mutex> lock(g_lockstep.mutex);
-    g_lockstep.cycleBalance[id] -= cycles;
-    if (lockstep->attached > 1) {
-        while (!g_lockstep.aborted.load(std::memory_order_acquire) &&
-               g_lockstep.cycleBalance[id] < -140000 &&
-               g_rt.slots[0].running.load(std::memory_order_acquire) &&
-               g_rt.slots[1].running.load(std::memory_order_acquire) &&
-               !g_rt.slots[0].paused.load(std::memory_order_acquire) &&
-               !g_rt.slots[1].paused.load(std::memory_order_acquire)) {
-            g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(2));
+    g_lockstep.totalCycles[id] += cycles;
+    if (lockstep && lockstep->attached > 1) {
+        const int other = 1 - id;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(12);
+        while (bothSlotsActive() &&
+               (g_lockstep.totalCycles[id] - g_lockstep.totalCycles[other]) > 4096 &&
+               std::chrono::steady_clock::now() < deadline) {
+            g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(1));
         }
     }
     return cycles;
@@ -321,11 +488,16 @@ void attachDualLockstep() {
     }
 
     g_lockstep.aborted.store(false, std::memory_order_release);
-    g_lockstep.cycleBalance[0] = 0;
-    g_lockstep.cycleBalance[1] = 0;
+    g_lockstep.totalCycles[0] = 0;
+    g_lockstep.totalCycles[1] = 0;
+    g_lockstep.waitingCount = 0;
+    g_lockstep.signalSeq = 0;
+    g_lockstep.loggedFirstSync.store(false, std::memory_order_relaxed);
 
     if (p0 == mPLATFORM_GBA) {
         g_lockstep.isGba = true;
+        std::memset(&g_lockstep.gba, 0, sizeof(g_lockstep.gba));
+        std::memset(g_lockstep.gbaNodes, 0, sizeof(g_lockstep.gbaNodes));
         GBASIOLockstepInit(&g_lockstep.gba);
         bindLockstepCallbacks(&g_lockstep.gba.d);
         for (int i = 0; i < 2; ++i) {
@@ -339,6 +511,8 @@ void attachDualLockstep() {
         LOGI("GBA Lockstep link-cable attached for 2 instances");
     } else if (p0 == mPLATFORM_GB) {
         g_lockstep.isGba = false;
+        std::memset(&g_lockstep.gb, 0, sizeof(g_lockstep.gb));
+        std::memset(g_lockstep.gbNodes, 0, sizeof(g_lockstep.gbNodes));
         GBSIOLockstepInit(&g_lockstep.gb);
         bindLockstepCallbacks(&g_lockstep.gb.d);
         for (int i = 0; i < 2; ++i) {
@@ -585,6 +759,17 @@ void emulationLoop(CoreSlot* slot) {
             }
 
             slot->core->setKeys(slot->core, slot->keyMask.load(std::memory_order_relaxed));
+            if (g_lockstep.active && g_lockstep.isGba &&
+                slot->core->platform(slot->core) == mPLATFORM_GBA) {
+                auto* gba = static_cast<struct GBA*>(slot->core->board);
+                if (gba && static_cast<int>(gba->sio.mode) != slot->lastSioMode) {
+                    slot->lastSioMode = static_cast<int>(gba->sio.mode);
+                    LOGI("Slot %d SIO mode changed -> %d (driver=%p)",
+                         slot->index,
+                         slot->lastSioMode,
+                         static_cast<void*>(gba->sio.driver));
+                }
+            }
 
             if (steps > 1) {
                 if (slot->scratchBuffer.size() < static_cast<size_t>(slot->videoWidth) * slot->videoHeight) {
@@ -802,6 +987,7 @@ bool loadRomIntoSlot(int idx, const std::string& romPath, const std::string& sav
     s.romBase = (dot == std::string::npos) ? fname : fname.substr(0, dot);
     s.loggedFirstAudio.store(false, std::memory_order_relaxed);
     s.loggedAudioDiag.store(false, std::memory_order_relaxed);
+    s.lastSioMode = -1;
 
     if (s.core) {
         s.core->deinit(s.core);
@@ -1158,9 +1344,34 @@ Java_com_alphagba_emu_MainActivity_nativeGetLogs(JNIEnv* env, jobject /*thiz*/) 
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_alphagba_emu_MainActivity_nativeSetLogPath(JNIEnv* env, jobject /*thiz*/, jstring pathJ) {
+    const char* pathC = env->GetStringUTFChars(pathJ, nullptr);
+    std::string path(pathC ? pathC : "");
+    env->ReleaseStringUTFChars(pathJ, pathC);
+    {
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        initLogFileLocked(path);
+    }
+    LOGI("=== Native log session started (%s) ===", path.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeClearLogs(JNIEnv* /*env*/, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(g_logMutex);
     g_logLines.clear();
+    if (!g_logFilePath.empty()) {
+        if (g_logFile) {
+            std::fclose(g_logFile);
+            g_logFile = nullptr;
+            g_logFd = -1;
+        }
+        g_logFile = std::fopen(g_logFilePath.c_str(), "wb");
+        if (g_logFile) {
+            std::fclose(g_logFile);
+            g_logFile = std::fopen(g_logFilePath.c_str(), "ab");
+            if (g_logFile) g_logFd = fileno(g_logFile);
+        }
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL

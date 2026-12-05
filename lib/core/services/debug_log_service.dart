@@ -1,5 +1,9 @@
 import 'dart:async';
 import 'dart:developer' as developer;
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 /// 日志级别，与原生层的 D/I/W/E 标记一一对应。
 enum DebugLogLevel {
@@ -90,6 +94,7 @@ class DebugLogService {
   NativeLogsProvider? _nativeLogsProvider;
   NativeLogsClearer? _nativeLogsClearer;
   int _sequence = 0;
+  File? _logFile;
 
   /// Flutter 侧日志变化通知（每次新增日志时推送当前快照）。
   Stream<List<DebugLogEntry>> get changes => _changes.stream;
@@ -98,6 +103,52 @@ class DebugLogService {
   List<DebugLogEntry> get entries => List<DebugLogEntry>.unmodifiable(_entries);
 
   bool get hasNativeHooks => _nativeLogsProvider != null;
+
+
+  Future<void> initPersistence() async {
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      final file = File(p.join(dir.path, 'alphagba_flutter.log'));
+      if (file.existsSync()) {
+        final lines = file.readAsLinesSync();
+        final tail = lines.length > maxEntries
+            ? lines.sublist(lines.length - maxEntries)
+            : lines;
+        for (final line in tail) {
+          final parsed = _parsePersistedLine(line);
+          if (parsed != null) _entries.add(parsed);
+        }
+        if (lines.length > maxEntries) {
+          file.writeAsStringSync('${tail.join('\n')}\n', flush: true);
+        }
+      }
+      _logFile = file;
+    } catch (_) {
+      // 测试环境无 path_provider 时静默降级为纯内存模式
+    }
+  }
+
+  DebugLogEntry? _parsePersistedLine(String line) {
+    final m = RegExp(r'^(\d{2}):(\d{2}):(\d{2})\.(\d{3})\s+([DIWE])\s+\[([^\]]+)\]\s*(.*)$')
+        .firstMatch(line);
+    if (m == null) return null;
+    final now = DateTime.now();
+    return DebugLogEntry(
+      sequence: _sequence++,
+      timestamp: DateTime(
+        now.year,
+        now.month,
+        now.day,
+        int.parse(m.group(1)!),
+        int.parse(m.group(2)!),
+        int.parse(m.group(3)!),
+        int.parse(m.group(4)!),
+      ),
+      level: _levelFromLetter(m.group(5)!),
+      source: m.group(6)!,
+      message: m.group(7) ?? '',
+    );
+  }
 
   void registerNativeHooks({
     required NativeLogsProvider provider,
@@ -128,6 +179,10 @@ class DebugLogService {
     if (_entries.length > maxEntries) {
       _entries.removeRange(0, _entries.length - maxEntries);
     }
+    try {
+      _logFile?.writeAsStringSync('${entry.format()}\n',
+          mode: FileMode.append, flush: true);
+    } catch (_) {}
     developer.log(message,
         name: 'AlphaGBA/$source', level: level.developerLevel);
     _emit();
@@ -166,6 +221,11 @@ class DebugLogService {
 
   Future<void> clear() async {
     _entries.clear();
+    try {
+      if (_logFile != null && _logFile!.existsSync()) {
+        _logFile!.writeAsStringSync('', flush: true);
+      }
+    } catch (_) {}
     final clearer = _nativeLogsClearer;
     if (clearer != null) {
       try {

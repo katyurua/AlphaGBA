@@ -101,6 +101,10 @@ class _DualEmulatorScreenState extends State<DualEmulatorScreen>
 
   Future<void> _startDual() async {
     try {
+      DebugLogService.instance.info(
+        'Starting dual-screen link: P1=${widget.topRom.title} | P2=${widget.bottomRom.title}',
+        source: 'DualEmulator',
+      );
       final settings = widget.settingsService.notifier.value;
       _bridge.initFfi();
       await NativeBridge.methodChannel.invokeMethod<void>('initialize');
@@ -161,6 +165,10 @@ class _DualEmulatorScreenState extends State<DualEmulatorScreen>
       await NativeBridge.methodChannel
           .invokeMethod<void>('setActiveSlot', {'slot': _activeSlot});
       await NativeBridge.methodChannel.invokeMethod<void>('startDualLoop');
+      DebugLogService.instance.info(
+        'Dual loop started: top=${_topW}x$_topH (tex=$topTex), bottom=${_bottomW}x$_bottomH (tex=$botTex)',
+        source: 'DualEmulator',
+      );
 
       if (!mounted) return;
       setState(() {
