@@ -39,16 +39,10 @@ if(NOT EXISTS "${MGBA_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "mGBA source not found at ${MGBA_DIR}. Run scripts/fetch_mgba.sh or let CI clone mgba-emu/mgba.")
 endif()
 
+# 将 mGBA 静态链接进 libalphagba_native.so，APK 中不再需要独立的 libmgba.so。
+# 注意：Java 侧只允许 System.loadLibrary("alphagba_native")，不要再加载 "mgba"。
+set(LIBMGBA_ONLY ON)
 add_subdirectory("${MGBA_DIR}" mgba_build EXCLUDE_FROM_ALL)
-
-# 关键修复：清除 VERSION / SOVERSION，避免生成 libmgba.so.0.10 导致 Android APK 打包漏掉软链接而在启动时 dlopen 闪退
-if(TARGET mgba)
-    set_target_properties(mgba PROPERTIES
-        VERSION ""
-        SOVERSION ""
-        NO_SONAME ON
-    )
-endif()
 
 add_library(alphagba_native SHARED
     alphagba_core.cpp

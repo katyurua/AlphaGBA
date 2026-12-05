@@ -1,6 +1,6 @@
 # AlphaGBA (Flutter + mGBA Native Android)
 
-High-performance GBA / GBC / GB emulator inspired by **AlphaGBA** (`hamberluo`), powered by the native **mGBA** C/C++ core compiled as `libmgba.so` with zero-copy rendering and low-latency audio.
+High-performance GBA / GBC / GB emulator inspired by **AlphaGBA** (`hamberluo`), powered by the native **mGBA** C/C++ core statically linked into `libalphagba_native.so` with zero-copy rendering and low-latency audio.
 
 ## Architecture
 

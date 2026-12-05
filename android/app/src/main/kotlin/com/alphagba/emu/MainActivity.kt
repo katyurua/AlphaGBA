@@ -12,7 +12,9 @@ import io.flutter.view.TextureRegistry
 class MainActivity : FlutterActivity() {
     companion object {
         init {
-            System.loadLibrary("mgba")
+            // mGBA is linked statically into libalphagba_native.so; there is no
+            // separate libmgba.so in the APK. Loading a missing library here
+            // throws UnsatisfiedLinkError before Flutter starts.
             System.loadLibrary("alphagba_native")
         }
     }
