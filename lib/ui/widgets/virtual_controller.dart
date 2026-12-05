@@ -20,6 +20,7 @@ class VirtualController extends StatelessWidget {
   final String? selectedGroupKey;
   final ValueChanged<String>? onSelectGroup;
   final void Function(String key, ControlPlacement next)? onUpdatePlacement;
+  final double? landscapeBezelWidth;
 
   const VirtualController({
     super.key,
@@ -35,6 +36,7 @@ class VirtualController extends StatelessWidget {
     this.selectedGroupKey,
     this.onSelectGroup,
     this.onUpdatePlacement,
+    this.landscapeBezelWidth,
   });
 
   String _key(String group) => '${isLandscape ? 'landscape' : 'portrait'}_$group';
@@ -89,10 +91,11 @@ class VirtualController extends StatelessWidget {
       ),
     );
 
+    final dpadSize = isLandscape ? 134.0 : 152.0;
     final dpad = _wrapSlot(
       'dpad',
       _DPad(
-        size: isLandscape ? 138 : 152,
+        size: dpadSize,
         palette: palette,
         onDirectionChanged: (mask) {
           _triggerHaptic();
@@ -117,28 +120,32 @@ class VirtualController extends StatelessWidget {
       ),
     );
 
+    final selectBtn = _MetaPillButton(
+      label: 'SELECT',
+      palette: palette,
+      onChanged: (p) {
+        if (p) _triggerHaptic();
+        input.setButtonState(GbaButton.select, p);
+      },
+    );
+
+    final startBtn = _MetaPillButton(
+      label: 'START',
+      palette: palette,
+      onChanged: (p) {
+        if (p) _triggerHaptic();
+        input.setButtonState(GbaButton.start, p);
+      },
+    );
+
     final metaRow = _wrapSlot(
       'meta',
       Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          _MetaPillButton(
-            label: 'SELECT',
-            palette: palette,
-            onChanged: (p) {
-              if (p) _triggerHaptic();
-              input.setButtonState(GbaButton.select, p);
-            },
-          ),
-          SizedBox(width: isLandscape ? 24 : 28),
-          _MetaPillButton(
-            label: 'START',
-            palette: palette,
-            onChanged: (p) {
-              if (p) _triggerHaptic();
-              input.setButtonState(GbaButton.start, p);
-            },
-          ),
+          selectBtn,
+          const SizedBox(width: 28),
+          startBtn,
         ],
       ),
     );
@@ -146,23 +153,55 @@ class VirtualController extends StatelessWidget {
     return Opacity(
       opacity: op,
       child: isLandscape
-          ? Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [lBtn, rBtn],
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [dpad, abCluster],
-                  ),
-                  Center(child: metaRow),
-                ],
-              ),
+          ? LayoutBuilder(
+              builder: (context, constraints) {
+                final w = constraints.maxWidth;
+                final h = constraints.maxHeight;
+                final sideWidth = landscapeBezelWidth != null
+                    ? ((w - landscapeBezelWidth!) / 2)
+                    : (w * 0.24);
+                final selectOffset = (sideWidth - 88)
+                    .clamp(16.0, (w / 2 - 190).clamp(16.0, 320.0));
+                final startOffset = (sideWidth - 82)
+                    .clamp(16.0, (w / 2 - 190).clamp(16.0, 320.0));
+                final dpadTop = ((h - dpadSize) * 0.44).clamp(66.0, 128.0);
+                final abTop = ((h - 152.0) * 0.44).clamp(62.0, 118.0);
+
+                return Stack(
+                  children: [
+                    Positioned(
+                      left: 18,
+                      top: 14,
+                      child: lBtn,
+                    ),
+                    Positioned(
+                      right: 18,
+                      top: 14,
+                      child: rBtn,
+                    ),
+                    Positioned(
+                      left: 18,
+                      top: dpadTop,
+                      child: dpad,
+                    ),
+                    Positioned(
+                      right: 18,
+                      top: abTop,
+                      child: abCluster,
+                    ),
+                    Positioned(
+                      left: selectOffset,
+                      bottom: 10,
+                      child: _wrapSlot('select', selectBtn),
+                    ),
+                    Positioned(
+                      right: startOffset,
+                      bottom: 10,
+                      child: _wrapSlot('start', startBtn),
+                    ),
+                  ],
+                );
+              },
             )
           : Container(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),

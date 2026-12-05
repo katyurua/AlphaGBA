@@ -241,6 +241,45 @@ class LibraryService {
     }
   }
 
+
+  Future<RomEntry> duplicateRomForDualPlay(RomEntry source) async {
+    final romsDir = await _ensureDir('roms');
+    final savesDir = await _ensureDir('saves');
+    final ext = p.extension(source.romPath);
+    final rawBase = p.basenameWithoutExtension(source.romPath);
+    final cleanBase = rawBase.replaceFirst(RegExp(r'\s*\(copy\d+\)$'), '');
+
+    int n = 1;
+    late String destPath;
+    late String copyLabel;
+    while (true) {
+      copyLabel = 'copy$n';
+      destPath = p.join(romsDir.path, '$cleanBase ($copyLabel)$ext');
+      if (!File(destPath).existsSync()) break;
+      n++;
+    }
+
+    await File(source.romPath).copy(destPath);
+    final newEntry = RomEntry(
+      id: '${DateTime.now().microsecondsSinceEpoch}_${destPath.hashCode}',
+      title: '$cleanBase ($copyLabel)',
+      romPath: destPath,
+      saveDir: savesDir.path,
+      platform: source.platform,
+      gameCode: source.gameCode,
+      copyLabel: copyLabel,
+      addedAt: DateTime.now(),
+    );
+
+    final current = await loadLibrary();
+    await _saveLibrary([newEntry, ...current]);
+    DebugLogService.instance.info(
+      'Created dual-play ROM copy: ${newEntry.title} -> $destPath',
+      source: 'Library',
+    );
+    return newEntry;
+  }
+
   Future<void> removeFromLibrary(String romId) async {
     final entries = await loadLibrary();
     entries.removeWhere((e) => e.id == romId);

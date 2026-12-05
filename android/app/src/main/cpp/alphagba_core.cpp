@@ -18,9 +18,12 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <type_traits>
 #include <vector>
 
 extern "C" {
@@ -28,7 +31,14 @@ extern "C" {
 #include <mgba/core/cheats.h>
 #include <mgba/core/config.h>
 #include <mgba/core/core.h>
+#include <mgba/core/lockstep.h>
 #include <mgba/core/serialize.h>
+#include <mgba/internal/gb/gb.h>
+#include <mgba/internal/gb/sio.h>
+#include <mgba/internal/gb/sio/lockstep.h>
+#include <mgba/internal/gba/gba.h>
+#include <mgba/internal/gba/sio.h>
+#include <mgba/internal/gba/sio/lockstep.h>
 #include <mgba-util/vfs.h>
 }
 
@@ -120,7 +130,8 @@ struct CoreOptions {
 };
 constexpr double kTargetFrameDurationNs = 1000000000.0 / 59.7275;
 
-struct EmulatorRuntime {
+struct CoreSlot {
+    int index = 0;
     std::mutex coreMutex;
     std::mutex windowMutex;
 
@@ -139,6 +150,16 @@ struct EmulatorRuntime {
     std::atomic<bool> running{false};
     std::atomic<bool> paused{false};
     std::atomic<uint16_t> keyMask{0};
+    std::atomic<double> measuredFps{0.0};
+    std::atomic<double> measuredSpeed{1.0};
+
+    std::thread emuThread;
+    std::vector<int16_t> tempAudioBuf;
+};
+
+struct EmulatorRuntime {
+    CoreSlot slots[2];
+    std::atomic<int> activeAudioSlot{0};
     std::atomic<double> speedMultiplier{1.0};
     std::atomic<int> frameskipMode{0}; // -1=auto, 0=off, 1..4=manual
 
@@ -148,10 +169,7 @@ struct EmulatorRuntime {
     std::atomic<int32_t> activeSampleRate{kDefaultAudioSampleRate};
     std::atomic<bool> linearFilter{false};
     std::atomic<float> audioVolume{1.0f};
-    std::atomic<double> measuredFps{0.0};
-    std::atomic<double> measuredSpeed{1.0};
 
-    std::thread emuThread;
     SLObjectItf slEngineObj = nullptr;
     SLEngineItf slEngine = nullptr;
     SLObjectItf slOutputMix = nullptr;
@@ -162,18 +180,189 @@ struct EmulatorRuntime {
     int16_t slBuffers[2][kSlBufferFrames * 2]{};
     int slBufferIndex = 0;
     AudioRingBuffer audioRing{16384};
-    std::vector<int16_t> tempAudioBuf;
 };
 
 EmulatorRuntime g_rt;
 
+struct LockstepCoordinator {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool active = false;
+    bool isGba = true;
+    std::atomic<bool> aborted{false};
+    int32_t cycleBalance[2] = {0, 0};
+
+    struct GBASIOLockstep gba{};
+    struct GBASIOLockstepNode gbaNodes[2]{};
+    struct GBSIOLockstep gb{};
+    struct GBSIOLockstepNode gbNodes[2]{};
+    bool nodeAttached[2] = {false, false};
+};
+
+LockstepCoordinator g_lockstep;
+
+void lockstepSignal(struct mLockstep* /*lockstep*/, unsigned /*mask*/) {
+    std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+    g_lockstep.cv.notify_all();
+}
+
+bool lockstepWait(struct mLockstep* lockstep, unsigned /*mask*/) {
+    std::unique_lock<std::mutex> lock(g_lockstep.mutex);
+    while (!g_lockstep.aborted.load(std::memory_order_acquire) &&
+           lockstep->transferActive &&
+           g_rt.slots[0].running.load(std::memory_order_acquire) &&
+           g_rt.slots[1].running.load(std::memory_order_acquire) &&
+           !g_rt.slots[0].paused.load(std::memory_order_acquire) &&
+           !g_rt.slots[1].paused.load(std::memory_order_acquire)) {
+        g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(4));
+    }
+    return !g_lockstep.aborted.load(std::memory_order_acquire);
+}
+
+void lockstepAddCycles(struct mLockstep* /*lockstep*/, int id, int32_t cycles) {
+    if (id < 0 || id >= 2) return;
+    std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+    g_lockstep.cycleBalance[id] += cycles;
+    g_lockstep.cv.notify_all();
+}
+
+int32_t lockstepUseCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
+    if (id < 0 || id >= 2) return cycles;
+    std::unique_lock<std::mutex> lock(g_lockstep.mutex);
+    g_lockstep.cycleBalance[id] -= cycles;
+    if (lockstep->attached > 1) {
+        while (!g_lockstep.aborted.load(std::memory_order_acquire) &&
+               g_lockstep.cycleBalance[id] < -140000 &&
+               g_rt.slots[0].running.load(std::memory_order_acquire) &&
+               g_rt.slots[1].running.load(std::memory_order_acquire) &&
+               !g_rt.slots[0].paused.load(std::memory_order_acquire) &&
+               !g_rt.slots[1].paused.load(std::memory_order_acquire)) {
+            g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(2));
+        }
+    }
+    return cycles;
+}
+
+void onLockstepUnload(struct mLockstep* /*lockstep*/) {
+    std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+    g_lockstep.aborted.store(true, std::memory_order_release);
+    g_lockstep.cv.notify_all();
+}
+
+template <typename R, typename... Args>
+struct UnloadAdapter {
+    static R call(Args... args) {
+        auto* lockstep = std::get<0>(std::tuple<Args...>(args...));
+        onLockstepUnload(lockstep);
+        if constexpr (!std::is_void_v<R>) {
+            return 0;
+        }
+    }
+};
+
+template <typename R, typename... Args>
+constexpr auto makeUnloadFn(R (*)(Args...)) -> R (*)(Args...) {
+    return &UnloadAdapter<R, Args...>::call;
+}
+
+void bindLockstepCallbacks(struct mLockstep* ls) {
+    ls->signal = lockstepSignal;
+    ls->wait = lockstepWait;
+    ls->addCycles = lockstepAddCycles;
+    ls->useCycles = lockstepUseCycles;
+    ls->unload = makeUnloadFn(static_cast<decltype(ls->unload)>(nullptr));
+}
+
+void detachDualLockstep() {
+    g_lockstep.aborted.store(true, std::memory_order_release);
+    g_lockstep.cv.notify_all();
+    if (!g_lockstep.active) return;
+
+    if (g_lockstep.isGba) {
+        for (int i = 0; i < 2; ++i) {
+            if (g_rt.slots[i].core && g_rt.slots[i].core->platform(g_rt.slots[i].core) == mPLATFORM_GBA) {
+                auto* gba = static_cast<struct GBA*>(g_rt.slots[i].core->board);
+                if (gba) GBASIOSetDriver(&gba->sio, nullptr);
+            }
+            if (g_lockstep.nodeAttached[i]) {
+                GBASIOLockstepDetachNode(&g_lockstep.gba, &g_lockstep.gbaNodes[i]);
+                g_lockstep.nodeAttached[i] = false;
+            }
+        }
+        GBASIOLockstepDeinit(&g_lockstep.gba);
+    } else {
+        for (int i = 0; i < 2; ++i) {
+            if (g_rt.slots[i].core && g_rt.slots[i].core->platform(g_rt.slots[i].core) == mPLATFORM_GB) {
+                auto* gb = static_cast<struct GB*>(g_rt.slots[i].core->board);
+                if (gb) GBSIOSetDriver(&gb->sio, nullptr);
+            }
+            if (g_lockstep.nodeAttached[i]) {
+                GBSIOLockstepDetachNode(&g_lockstep.gb, &g_lockstep.gbNodes[i]);
+                g_lockstep.nodeAttached[i] = false;
+            }
+        }
+        GBSIOLockstepDeinit(&g_lockstep.gb);
+    }
+    g_lockstep.active = false;
+    LOGI("Dual-screen lockstep detached");
+}
+
+void attachDualLockstep() {
+    detachDualLockstep();
+    struct mCore* c0 = g_rt.slots[0].core;
+    struct mCore* c1 = g_rt.slots[1].core;
+    if (!c0 || !c1) return;
+
+    const auto p0 = c0->platform(c0);
+    const auto p1 = c1->platform(c1);
+    if (p0 != p1) {
+        LOGW("Dual-screen lockstep skipped: mismatched platforms (%d vs %d)",
+             static_cast<int>(p0), static_cast<int>(p1));
+        return;
+    }
+
+    g_lockstep.aborted.store(false, std::memory_order_release);
+    g_lockstep.cycleBalance[0] = 0;
+    g_lockstep.cycleBalance[1] = 0;
+
+    if (p0 == mPLATFORM_GBA) {
+        g_lockstep.isGba = true;
+        GBASIOLockstepInit(&g_lockstep.gba);
+        bindLockstepCallbacks(&g_lockstep.gba.d);
+        for (int i = 0; i < 2; ++i) {
+            GBASIOLockstepNodeCreate(&g_lockstep.gbaNodes[i]);
+            GBASIOLockstepAttachNode(&g_lockstep.gba, &g_lockstep.gbaNodes[i]);
+            g_lockstep.nodeAttached[i] = true;
+            auto* gba = static_cast<struct GBA*>(g_rt.slots[i].core->board);
+            if (gba) GBASIOSetDriver(&gba->sio, &g_lockstep.gbaNodes[i].d);
+        }
+        g_lockstep.active = true;
+        LOGI("GBA Lockstep link-cable attached for 2 instances");
+    } else if (p0 == mPLATFORM_GB) {
+        g_lockstep.isGba = false;
+        GBSIOLockstepInit(&g_lockstep.gb);
+        bindLockstepCallbacks(&g_lockstep.gb.d);
+        for (int i = 0; i < 2; ++i) {
+            GBSIOLockstepNodeCreate(&g_lockstep.gbNodes[i]);
+            GBSIOLockstepAttachNode(&g_lockstep.gb, &g_lockstep.gbNodes[i]);
+            g_lockstep.nodeAttached[i] = true;
+            auto* gb = static_cast<struct GB*>(g_rt.slots[i].core->board);
+            if (gb) GBSIOSetDriver(&gb->sio, &g_lockstep.gbNodes[i].d);
+        }
+        g_lockstep.active = true;
+        LOGI("GB/GBC Lockstep link-cable attached for 2 instances");
+    }
+}
+
 void fillAudioOutputBuffer(int16_t* out, size_t numFrames) {
     const bool ffMute = g_rt.muteDuringFastForward.load(std::memory_order_relaxed) &&
                         g_rt.speedMultiplier.load(std::memory_order_relaxed) > 1.25;
+    const int activeSlot = g_rt.activeAudioSlot.load(std::memory_order_relaxed);
+    const CoreSlot& s = g_rt.slots[activeSlot == 1 ? 1 : 0];
     if (g_rt.audioMuted.load(std::memory_order_relaxed) ||
         ffMute ||
-        g_rt.paused.load(std::memory_order_relaxed) ||
-        !g_rt.running.load(std::memory_order_relaxed)) {
+        s.paused.load(std::memory_order_relaxed) ||
+        !s.running.load(std::memory_order_relaxed)) {
         std::memset(out, 0, numFrames * 2 * sizeof(int16_t));
         return;
     }
@@ -271,7 +460,6 @@ void startAudioEngine() {
     (*g_rt.slBufferQueue)->RegisterCallback(g_rt.slBufferQueue, slBufferCallback, nullptr);
     (*g_rt.slPlayer)->SetPlayState(g_rt.slPlayer, SL_PLAYSTATE_PLAYING);
 
-    // 预填充两块缓冲区以启动硬件回调链
     std::memset(g_rt.slBuffers, 0, sizeof(g_rt.slBuffers));
     g_rt.slBufferIndex = 0;
     (*g_rt.slBufferQueue)->Enqueue(g_rt.slBufferQueue, g_rt.slBuffers[0], EmulatorRuntime::kSlBufferFrames * 2 * sizeof(int16_t));
@@ -280,58 +468,37 @@ void startAudioEngine() {
     LOGI("OpenSL ES audio started (%u Hz)", sr);
 }
 
-void pumpAudioSamples(struct mCore* core, int speedStepCount) {
+void pumpAudioSamples(CoreSlot& slot, struct mCore* core, int speedStepCount) {
     blip_t* left = core->getAudioChannel(core, 0);
     blip_t* right = core->getAudioChannel(core, 1);
     if (!left || !right) return;
 
     int avail = blip_samples_avail(left);
-    if (avail <= 0) {
-        if (!g_rt.loggedAudioDiag.exchange(true, std::memory_order_relaxed)) {
-            LOGW("Audio diag: avail=%d left=%p right=%p vol=%d mute=%d",
-                 avail, left, right, core->opts.volume, core->opts.mute ? 1 : 0);
-        }
+    if (avail <= 0) return;
+
+    if (slot.tempAudioBuf.size() < static_cast<size_t>(avail) * 2) {
+        slot.tempAudioBuf.resize(static_cast<size_t>(avail) * 2);
+    }
+    int produced = blip_read_samples(left, slot.tempAudioBuf.data(), avail, 1);
+    blip_read_samples(right, slot.tempAudioBuf.data() + 1, avail, 1);
+    if (produced <= 0) return;
+
+    // 双屏模式下仅当前激活屏幕输出音频，非激活屏幕仅排空 blip 缓冲
+    if (slot.index != g_rt.activeAudioSlot.load(std::memory_order_relaxed)) {
         return;
     }
 
-    if (g_rt.tempAudioBuf.size() < static_cast<size_t>(avail) * 2) {
-        g_rt.tempAudioBuf.resize(static_cast<size_t>(avail) * 2);
-    }
-    int produced = blip_read_samples(left, g_rt.tempAudioBuf.data(), avail, 1);
-    blip_read_samples(right, g_rt.tempAudioBuf.data() + 1, avail, 1);
-    if (!g_rt.loggedAudioDiag.exchange(true, std::memory_order_relaxed)) {
-        int16_t p0 = 0;
-        for (int i = 0; i < produced * 2; ++i) {
-            int16_t v = g_rt.tempAudioBuf[i];
-            if (v < 0) v = static_cast<int16_t>(-v);
-            if (v > p0) p0 = v;
-        }
-        LOGI("Audio diag: avail=%d produced=%d peak=%d vol=%d mute=%d",
-             avail, produced, p0, core->opts.volume, core->opts.mute ? 1 : 0);
-    }
-    if (produced <= 0) return;
-
     if (speedStepCount <= 1) {
-        const size_t written = g_rt.audioRing.write(g_rt.tempAudioBuf.data(), static_cast<size_t>(produced));
-        int16_t peak = 0;
-        for (int i = 0; i < produced * 2; ++i) {
-            int16_t v = g_rt.tempAudioBuf[i];
-            if (v < 0) v = static_cast<int16_t>(-v);
-            if (v > peak) peak = v;
-        }
-        if (peak > 0 && !g_rt.loggedFirstAudio.exchange(true, std::memory_order_relaxed)) {
-            LOGI("Audio: first non-silent %d samples pumped (peak=%d, ringWrite=%zu)", produced, peak, written);
-        }
+        g_rt.audioRing.write(slot.tempAudioBuf.data(), static_cast<size_t>(produced));
     } else {
-        // 高倍速（如 5x / 10x）下按步长抽样写入，防止环形缓冲区溢出
         size_t downsampled = 0;
         for (int i = 0; i < produced; i += speedStepCount) {
-            g_rt.tempAudioBuf[downsampled * 2] = g_rt.tempAudioBuf[static_cast<size_t>(i) * 2];
-            g_rt.tempAudioBuf[downsampled * 2 + 1] = g_rt.tempAudioBuf[static_cast<size_t>(i) * 2 + 1];
+            slot.tempAudioBuf[downsampled * 2] = slot.tempAudioBuf[static_cast<size_t>(i) * 2];
+            slot.tempAudioBuf[downsampled * 2 + 1] = slot.tempAudioBuf[static_cast<size_t>(i) * 2 + 1];
             ++downsampled;
         }
         if (downsampled > 0) {
-            g_rt.audioRing.write(g_rt.tempAudioBuf.data(), downsampled);
+            g_rt.audioRing.write(slot.tempAudioBuf.data(), downsampled);
         }
     }
 }
@@ -364,9 +531,9 @@ void writeBmpThumbnail(const std::string& path, const uint32_t* pixels, int32_t 
         const uint32_t* src = pixels + y * stride;
         for (int32_t x = 0; x < w; ++x) {
             const uint32_t c = src[x];
-            rowBuf[x * 3 + 0] = static_cast<uint8_t>((c >> 16) & 0xFF); // B
-            rowBuf[x * 3 + 1] = static_cast<uint8_t>((c >> 8) & 0xFF);  // G
-            rowBuf[x * 3 + 2] = static_cast<uint8_t>(c & 0xFF);         // R
+            rowBuf[x * 3 + 0] = static_cast<uint8_t>((c >> 16) & 0xFF);
+            rowBuf[x * 3 + 1] = static_cast<uint8_t>((c >> 8) & 0xFF);
+            rowBuf[x * 3 + 2] = static_cast<uint8_t>(c & 0xFF);
         }
         std::fwrite(rowBuf.data(), 1, rowBuf.size(), f);
     }
@@ -388,22 +555,17 @@ inline void fillOpaqueAlphaRow(uint32_t* row, int32_t width) {
     }
 }
 
-
-void emulationLoop() {
+void emulationLoop(CoreSlot* slot) {
     using clock = std::chrono::steady_clock;
     auto lastStatTime = clock::now();
-    auto lastLoopLogTime = clock::now();
     int emulatedFramesInWindow = 0;
     uint64_t totalFrames = 0;
     uint64_t postedFrames = 0;
-    uint64_t lockFailures = 0;
-    bool loggedFirstPost = false;
-    bool loggedMissingWindow = false;
     auto nextFrameTime = clock::now();
 
-    LOGI("Emulation thread started");
-    while (g_rt.running.load(std::memory_order_acquire)) {
-        if (g_rt.paused.load(std::memory_order_acquire)) {
+    LOGI("Emulation thread started for slot %d", slot->index);
+    while (slot->running.load(std::memory_order_acquire)) {
+        if (slot->paused.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
             nextFrameTime = clock::now();
             continue;
@@ -417,106 +579,82 @@ void emulationLoop() {
         }
 
         {
-            std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-            if (!g_rt.core) {
+            std::lock_guard<std::mutex> lock(slot->coreMutex);
+            if (!slot->core) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(8));
                 continue;
             }
 
-            g_rt.core->setKeys(g_rt.core, g_rt.keyMask.load(std::memory_order_relaxed));
+            slot->core->setKeys(slot->core, slot->keyMask.load(std::memory_order_relaxed));
 
-            // 1) 快进跳帧：前 (steps - 1) 帧使用内存缓冲快速推进模拟状态，不触碰 Surface
             if (steps > 1) {
-                if (g_rt.scratchBuffer.size() < static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight) {
-                    g_rt.scratchBuffer.resize(static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight);
+                if (slot->scratchBuffer.size() < static_cast<size_t>(slot->videoWidth) * slot->videoHeight) {
+                    slot->scratchBuffer.resize(static_cast<size_t>(slot->videoWidth) * slot->videoHeight);
                 }
-                g_rt.core->setVideoBuffer(g_rt.core, g_rt.scratchBuffer.data(), g_rt.videoWidth);
+                slot->core->setVideoBuffer(slot->core, slot->scratchBuffer.data(), slot->videoWidth);
                 for (int s = 0; s < steps - 1; ++s) {
-                    if (!g_rt.running.load(std::memory_order_acquire) ||
-                        g_rt.paused.load(std::memory_order_acquire)) {
+                    if (!slot->running.load(std::memory_order_acquire) ||
+                        slot->paused.load(std::memory_order_acquire)) {
                         break;
                     }
-                    g_rt.core->runFrame(g_rt.core);
-                    pumpAudioSamples(g_rt.core, steps);
+                    slot->core->runFrame(slot->core);
+                    pumpAudioSamples(*slot, slot->core, steps);
                     ++emulatedFramesInWindow;
                     ++totalFrames;
                 }
             }
 
-            if (!g_rt.running.load(std::memory_order_acquire) ||
-                g_rt.paused.load(std::memory_order_acquire)) {
+            if (!slot->running.load(std::memory_order_acquire) ||
+                slot->paused.load(std::memory_order_acquire)) {
                 continue;
             }
-            // 2) 真正零拷贝渲染帧：直接锁定 ANativeWindow_Buffer 并让 mGBA 写入硬件缓冲区
+
             bool posted = false;
             {
-                std::lock_guard<std::mutex> wlock(g_rt.windowMutex);
-                if (g_rt.window) {
+                std::lock_guard<std::mutex> wlock(slot->windowMutex);
+                if (slot->window) {
                     ANativeWindow_Buffer buf{};
-                    const int lockResult = ANativeWindow_lock(g_rt.window, &buf, nullptr);
-                    if (lockResult == 0) {
-                        g_rt.core->setVideoBuffer(
-                            g_rt.core,
+                    if (ANativeWindow_lock(slot->window, &buf, nullptr) == 0) {
+                        slot->core->setVideoBuffer(
+                            slot->core,
                             static_cast<color_t*>(buf.bits),
                             static_cast<size_t>(buf.stride));
-                        g_rt.core->runFrame(g_rt.core);
-                        // mGBA XBGR8888 高字节 alpha 默认为 0；原地置位 alpha=0xFF（零额外缓冲、零 memcpy）
+                        slot->core->runFrame(slot->core);
                         auto* pixels = static_cast<uint32_t*>(buf.bits);
-                        const int32_t maxH = buf.height < static_cast<int32_t>(g_rt.videoHeight)
+                        const int32_t maxH = buf.height < static_cast<int32_t>(slot->videoHeight)
                             ? buf.height
-                            : static_cast<int32_t>(g_rt.videoHeight);
-                        const int32_t maxW = buf.width < static_cast<int32_t>(g_rt.videoWidth)
+                            : static_cast<int32_t>(slot->videoHeight);
+                        const int32_t maxW = buf.width < static_cast<int32_t>(slot->videoWidth)
                             ? buf.width
-                            : static_cast<int32_t>(g_rt.videoWidth);
+                            : static_cast<int32_t>(slot->videoWidth);
                         for (int32_t y = 0; y < maxH; ++y) {
                             fillOpaqueAlphaRow(pixels + y * buf.stride, maxW);
                         }
-                        const int thumbSlot = g_rt.pendingThumbSlot.exchange(0, std::memory_order_relaxed);
-                        if (thumbSlot > 0 && !g_rt.saveDir.empty() && !g_rt.romBase.empty()) {
-                            const std::string thumbPath = g_rt.saveDir + "/" + g_rt.romBase + ".ss" + std::to_string(thumbSlot) + ".bmp";
+                        const int thumbSlot = slot->pendingThumbSlot.exchange(0, std::memory_order_relaxed);
+                        if (thumbSlot > 0 && !slot->saveDir.empty() && !slot->romBase.empty()) {
+                            const std::string thumbPath = slot->saveDir + "/" + slot->romBase + ".ss" + std::to_string(thumbSlot) + ".bmp";
                             writeBmpThumbnail(thumbPath, pixels, maxW, maxH, buf.stride);
                         }
-                        // 仅在暂停前或刚恢复时缓存尺寸，供切后台恢复重绘使用（正常帧不拷贝）
-                        if (g_rt.paused.load(std::memory_order_relaxed)) {
-                            g_rt.lastFrame.resize(static_cast<size_t>(maxW) * maxH);
+                        if (slot->paused.load(std::memory_order_relaxed)) {
+                            slot->lastFrame.resize(static_cast<size_t>(maxW) * maxH);
                             for (int32_t y = 0; y < maxH; ++y) {
-                                std::memcpy(g_rt.lastFrame.data() + y * maxW, pixels + y * buf.stride, static_cast<size_t>(maxW) * 4);
+                                std::memcpy(slot->lastFrame.data() + y * maxW, pixels + y * buf.stride, static_cast<size_t>(maxW) * 4);
                             }
                         }
-                        ANativeWindow_unlockAndPost(g_rt.window);
+                        ANativeWindow_unlockAndPost(slot->window);
                         posted = true;
                         ++postedFrames;
-                        if (!loggedFirstPost) {
-                            LOGI(
-                                "First zero-copy frame posted: %ux%u stride=%d format=%d",
-                                g_rt.videoWidth,
-                                g_rt.videoHeight,
-                                buf.stride,
-                                buf.format);
-                            loggedFirstPost = true;
-                        }
-                    } else {
-                        ++lockFailures;
-                        if (lockFailures == 1 || lockFailures % 300 == 0) {
-                            LOGW(
-                                "ANativeWindow_lock failed: result=%d failures=%llu",
-                                lockResult,
-                                static_cast<unsigned long long>(lockFailures));
-                        }
                     }
-                } else if (!loggedMissingWindow) {
-                    LOGW("No ANativeWindow attached; rendering frames to scratch buffer");
-                    loggedMissingWindow = true;
                 }
             }
             if (!posted) {
-                if (g_rt.scratchBuffer.size() < static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight) {
-                    g_rt.scratchBuffer.resize(static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight);
+                if (slot->scratchBuffer.size() < static_cast<size_t>(slot->videoWidth) * slot->videoHeight) {
+                    slot->scratchBuffer.resize(static_cast<size_t>(slot->videoWidth) * slot->videoHeight);
                 }
-                g_rt.core->setVideoBuffer(g_rt.core, g_rt.scratchBuffer.data(), g_rt.videoWidth);
-                g_rt.core->runFrame(g_rt.core);
+                slot->core->setVideoBuffer(slot->core, slot->scratchBuffer.data(), slot->videoWidth);
+                slot->core->runFrame(slot->core);
             }
-            pumpAudioSamples(g_rt.core, steps);
+            pumpAudioSamples(*slot, slot->core, steps);
             ++emulatedFramesInWindow;
             ++totalFrames;
         }
@@ -524,46 +662,34 @@ void emulationLoop() {
         if (steps > 1) {
             std::this_thread::yield();
         }
-        // 统计实时 FPS 与倍率
         const auto now = clock::now();
         const double elapsedSec = std::chrono::duration<double>(now - lastStatTime).count();
         if (elapsedSec >= 0.5) {
             const double fps = emulatedFramesInWindow / elapsedSec;
-            g_rt.measuredFps.store(fps, std::memory_order_relaxed);
-            g_rt.measuredSpeed.store(fps / 59.7275, std::memory_order_relaxed);
+            slot->measuredFps.store(fps, std::memory_order_relaxed);
+            slot->measuredSpeed.store(fps / 59.7275, std::memory_order_relaxed);
             emulatedFramesInWindow = 0;
             lastStatTime = now;
         }
-        if (now - lastLoopLogTime >= std::chrono::seconds(5)) {
-            LOGD(
-                "Loop alive: fps=%.1f speed=%.2fx frames=%llu posted=%llu lockFailures=%llu",
-                g_rt.measuredFps.load(std::memory_order_relaxed),
-                g_rt.measuredSpeed.load(std::memory_order_relaxed),
-                static_cast<unsigned long long>(totalFrames),
-                static_cast<unsigned long long>(postedFrames),
-                static_cast<unsigned long long>(lockFailures));
-            lastLoopLogTime = now;
-        }
 
-        // 自动跳帧（目标稳定 60 FPS）：仅在 1x 常速且落后于目标节拍时，跳过表面提交以追帧
         if (speed < 1.5 && fsMode < 0) {
             const auto targetStepNs = std::chrono::nanoseconds(static_cast<int64_t>(kTargetFrameDurationNs));
             nextFrameTime += targetStepNs;
             int catchUp = 0;
             while (clock::now() > nextFrameTime + std::chrono::milliseconds(2) &&
                    catchUp < 3 &&
-                   g_rt.running.load(std::memory_order_acquire) &&
-                   !g_rt.paused.load(std::memory_order_acquire)) {
+                   slot->running.load(std::memory_order_acquire) &&
+                   !slot->paused.load(std::memory_order_acquire)) {
                 {
-                    std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-                    if (!g_rt.core) break;
-                    if (g_rt.scratchBuffer.size() < static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight) {
-                        g_rt.scratchBuffer.resize(static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight);
+                    std::lock_guard<std::mutex> lock(slot->coreMutex);
+                    if (!slot->core) break;
+                    if (slot->scratchBuffer.size() < static_cast<size_t>(slot->videoWidth) * slot->videoHeight) {
+                        slot->scratchBuffer.resize(static_cast<size_t>(slot->videoWidth) * slot->videoHeight);
                     }
-                    g_rt.core->setKeys(g_rt.core, g_rt.keyMask.load(std::memory_order_relaxed));
-                    g_rt.core->setVideoBuffer(g_rt.core, g_rt.scratchBuffer.data(), g_rt.videoWidth);
-                    g_rt.core->runFrame(g_rt.core);
-                    pumpAudioSamples(g_rt.core, 1);
+                    slot->core->setKeys(slot->core, slot->keyMask.load(std::memory_order_relaxed));
+                    slot->core->setVideoBuffer(slot->core, slot->scratchBuffer.data(), slot->videoWidth);
+                    slot->core->runFrame(slot->core);
+                    pumpAudioSamples(*slot, slot->core, 1);
                     ++emulatedFramesInWindow;
                     ++totalFrames;
                 }
@@ -576,7 +702,6 @@ void emulationLoop() {
                 nextFrameTime = clock::now();
             }
         } else {
-            // 手动跳帧或倍速下的精准节拍同步
             const int64_t batchNs = (speed < 1.5 && fsMode > 0)
                 ? static_cast<int64_t>(kTargetFrameDurationNs * steps)
                 : static_cast<int64_t>(kTargetFrameDurationNs);
@@ -589,15 +714,11 @@ void emulationLoop() {
         }
     }
 
-
-    LOGI(
-        "Emulation thread stopped: frames=%llu posted=%llu failures=%llu",
-        static_cast<unsigned long long>(totalFrames),
-        static_cast<unsigned long long>(postedFrames),
-        static_cast<unsigned long long>(lockFailures));
+    LOGI("Emulation thread stopped for slot %d: frames=%llu posted=%llu",
+         slot->index,
+         static_cast<unsigned long long>(totalFrames),
+         static_cast<unsigned long long>(postedFrames));
 }
-
-
 
 void applyOptionsToCoreLocked(struct mCore* core) {
     if (!core) return;
@@ -629,23 +750,127 @@ void applyOptionsToCoreLocked(struct mCore* core) {
     }
 }
 
-void stopLoopInternal() {
-    g_rt.running.store(false, std::memory_order_release);
-    if (g_rt.emuThread.joinable()) {
-        g_rt.emuThread.join();
+void stopSlotLoop(int idx) {
+    CoreSlot& s = g_rt.slots[idx];
+    s.running.store(false, std::memory_order_release);
+    if (s.emuThread.joinable()) {
+        s.emuThread.join();
     }
+}
+
+void stopLoopInternal() {
+    g_lockstep.aborted.store(true, std::memory_order_release);
+    g_lockstep.cv.notify_all();
+    stopSlotLoop(0);
+    stopSlotLoop(1);
+}
+
+void setSurfaceForSlot(JNIEnv* env, int idx, jobject surface, jint width, jint height) {
+    CoreSlot& s = g_rt.slots[idx];
+    std::lock_guard<std::mutex> lock(s.windowMutex);
+    if (s.window) {
+        ANativeWindow_release(s.window);
+        s.window = nullptr;
+    }
+    if (surface != nullptr) {
+        s.window = ANativeWindow_fromSurface(env, surface);
+        if (s.window && width > 0 && height > 0) {
+            ANativeWindow_setBuffersGeometry(s.window, width, height, WINDOW_FORMAT_RGBA_8888);
+            if (s.paused.load(std::memory_order_relaxed) && !s.lastFrame.empty()) {
+                ANativeWindow_Buffer buf{};
+                if (ANativeWindow_lock(s.window, &buf, nullptr) == 0) {
+                    const int32_t maxH = buf.height < static_cast<int32_t>(s.videoHeight) ? buf.height : static_cast<int32_t>(s.videoHeight);
+                    const int32_t maxW = buf.width < static_cast<int32_t>(s.videoWidth) ? buf.width : static_cast<int32_t>(s.videoWidth);
+                    auto* dst = static_cast<uint32_t*>(buf.bits);
+                    for (int32_t y = 0; y < maxH; ++y) {
+                        std::memcpy(dst + y * buf.stride, s.lastFrame.data() + y * maxW, static_cast<size_t>(maxW) * 4);
+                    }
+                    ANativeWindow_unlockAndPost(s.window);
+                }
+            }
+        }
+    }
+}
+
+bool loadRomIntoSlot(int idx, const std::string& romPath, const std::string& saveDir, int& outW, int& outH) {
+    CoreSlot& s = g_rt.slots[idx];
+    s.index = idx;
+    std::lock_guard<std::mutex> lock(s.coreMutex);
+    s.saveDir = saveDir;
+    const size_t slash = romPath.find_last_of('/');
+    const std::string fname = (slash == std::string::npos) ? romPath : romPath.substr(slash + 1);
+    const size_t dot = fname.find_last_of('.');
+    s.romBase = (dot == std::string::npos) ? fname : fname.substr(0, dot);
+    s.loggedFirstAudio.store(false, std::memory_order_relaxed);
+    s.loggedAudioDiag.store(false, std::memory_order_relaxed);
+
+    if (s.core) {
+        s.core->deinit(s.core);
+        s.core = nullptr;
+    }
+
+    struct mCore* core = mCoreFind(romPath.c_str());
+    if (!core) {
+        LOGE("mCoreFind failed for slot %d: %s", idx, romPath.c_str());
+        return false;
+    }
+    core->init(core);
+    mCoreInitConfig(core, nullptr);
+    mCoreConfigSetDefaultValue(&core->config, "savegamePath", saveDir.c_str());
+    mCoreConfigSetDefaultValue(&core->config, "savestatePath", saveDir.c_str());
+    applyOptionsToCoreLocked(core);
+
+    if (!mCoreLoadFile(core, romPath.c_str())) {
+        core->deinit(core);
+        LOGE("mCoreLoadFile failed for slot %d: %s", idx, romPath.c_str());
+        return false;
+    }
+
+    mCoreAutoloadSave(core);
+    mCoreAutoloadCheats(core);
+    core->setAudioBufferSize(core, static_cast<size_t>(g_rt.options.audioBufferSize));
+    core->desiredVideoDimensions(core, &s.videoWidth, &s.videoHeight);
+
+    const size_t pixelCount = static_cast<size_t>(s.videoWidth) * s.videoHeight;
+    if (s.scratchBuffer.size() < pixelCount) {
+        s.scratchBuffer.resize(pixelCount);
+    }
+    core->setVideoBuffer(core, s.scratchBuffer.data(), s.videoWidth);
+    core->reset(core);
+    core->opts.mute = false;
+    core->opts.volume = 0x100;
+    mCoreLoadConfig(core);
+
+    unsigned freq = core->frequency(core);
+    blip_t* left = core->getAudioChannel(core, 0);
+    blip_t* right = core->getAudioChannel(core, 1);
+    const int32_t outSr = g_rt.options.audioSampleRate;
+    if (left) blip_set_rates(left, freq, outSr);
+    if (right) blip_set_rates(right, freq, outSr);
+
+    s.core = core;
+    outW = static_cast<int>(s.videoWidth);
+    outH = static_cast<int>(s.videoHeight);
+    LOGI("Slot %d ROM ready: %s (%ux%u)", idx, romPath.c_str(), s.videoWidth, s.videoHeight);
+    return true;
 }
 
 } // namespace
 
 // 供 Flutter dart:ffi 直接零开销调用的按键更新符号
 extern "C" __attribute__((visibility("default"))) void alphagba_set_keys(uint16_t mask) {
-    g_rt.keyMask.store(mask, std::memory_order_relaxed);
+    g_rt.slots[0].keyMask.store(mask, std::memory_order_relaxed);
+}
+
+extern "C" __attribute__((visibility("default"))) void alphagba_set_keys_for_slot(int32_t slot, uint16_t mask) {
+    const int idx = (slot == 1) ? 1 : 0;
+    g_rt.slots[idx].keyMask.store(mask, std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeInit(JNIEnv* /*env*/, jobject /*thiz*/) {
-    LOGI("nativeInit: audio engine start requested");
+    g_rt.slots[0].index = 0;
+    g_rt.slots[1].index = 1;
     startAudioEngine();
 }
 
@@ -656,43 +881,18 @@ Java_com_alphagba_emu_MainActivity_nativeSetSurface(
     jobject surface,
     jint width,
     jint height) {
-    std::lock_guard<std::mutex> lock(g_rt.windowMutex);
-    if (g_rt.window) {
-        LOGI("Detaching ANativeWindow surface");
-        ANativeWindow_release(g_rt.window);
-        g_rt.window = nullptr;
-    }
-    if (surface != nullptr) {
-        g_rt.window = ANativeWindow_fromSurface(env, surface);
-        if (g_rt.window && width > 0 && height > 0) {
-            const int geometryResult = ANativeWindow_setBuffersGeometry(
-                g_rt.window,
-                width,
-                height,
-                WINDOW_FORMAT_RGBA_8888);
-            LOGI(
-                "Surface attached: %dx%d, geometry result=%d",
-                width,
-                height,
-                geometryResult);
-            if (g_rt.paused.load(std::memory_order_relaxed) && !g_rt.lastFrame.empty()) {
-                ANativeWindow_Buffer buf{};
-                if (ANativeWindow_lock(g_rt.window, &buf, nullptr) == 0) {
-                    const int32_t maxH = buf.height < static_cast<int32_t>(g_rt.videoHeight) ? buf.height : static_cast<int32_t>(g_rt.videoHeight);
-                    const int32_t maxW = buf.width < static_cast<int32_t>(g_rt.videoWidth) ? buf.width : static_cast<int32_t>(g_rt.videoWidth);
-                    auto* dst = static_cast<uint32_t*>(buf.bits);
-                    for (int32_t y = 0; y < maxH; ++y) {
-                        std::memcpy(dst + y * buf.stride, g_rt.lastFrame.data() + y * maxW, static_cast<size_t>(maxW) * 4);
-                    }
-                    ANativeWindow_unlockAndPost(g_rt.window);
-                }
-            }
-        } else {
-            LOGE("ANativeWindow_fromSurface failed (%dx%d)", width, height);
-        }
-    } else {
-        LOGI("Surface detached");
-    }
+    setSurfaceForSlot(env, 0, surface, width, height);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_alphagba_emu_MainActivity_nativeSetSlotSurface(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jint slot,
+    jobject surface,
+    jint width,
+    jint height) {
+    setSurfaceForSlot(env, slot == 1 ? 1 : 0, surface, width, height);
 }
 
 extern "C" JNIEXPORT jintArray JNICALL
@@ -702,6 +902,7 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
     jstring romPathJ,
     jstring saveDirJ) {
     stopLoopInternal();
+    detachDualLockstep();
 
     const char* romPathC = env->GetStringUTFChars(romPathJ, nullptr);
     const char* saveDirC = env->GetStringUTFChars(saveDirJ, nullptr);
@@ -710,218 +911,197 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
     env->ReleaseStringUTFChars(romPathJ, romPathC);
     env->ReleaseStringUTFChars(saveDirJ, saveDirC);
 
-    LOGI("Loading ROM: %s", romPath.c_str());
-    LOGI("Save directory: %s", saveDir.c_str());
-    {
-        std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-        g_rt.saveDir = saveDir;
-        const size_t slash = romPath.find_last_of('/');
-        const std::string fname = (slash == std::string::npos) ? romPath : romPath.substr(slash + 1);
-        const size_t dot = fname.find_last_of('.');
-        g_rt.romBase = (dot == std::string::npos) ? fname : fname.substr(0, dot);
-        g_rt.loggedFirstAudio.store(false, std::memory_order_relaxed);
-        g_rt.loggedAudioDiag.store(false, std::memory_order_relaxed);
-    }
-
     int outArr[3] = {0, 240, 160};
-    {
-        std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-        if (g_rt.core) {
-            LOGI("Deinitializing previous core");
-            g_rt.core->deinit(g_rt.core);
-            g_rt.core = nullptr;
-        }
-
-        struct mCore* core = mCoreFind(romPath.c_str());
-        if (core) {
-            LOGI("Core found: platform=%d", static_cast<int>(core->platform(core)));
-            core->init(core);
-            mCoreInitConfig(core, nullptr);
-            mCoreConfigSetDefaultValue(&core->config, "savegamePath", saveDir.c_str());
-            mCoreConfigSetDefaultValue(&core->config, "savestatePath", saveDir.c_str());
-            applyOptionsToCoreLocked(core);
-
-            if (mCoreLoadFile(core, romPath.c_str())) {
-                LOGI("ROM file loaded: %zu bytes", core->romSize(core));
-
-                const bool saveLoaded = mCoreAutoloadSave(core);
-                const bool cheatsLoaded = mCoreAutoloadCheats(core);
-                LOGI(
-                    "Autoload complete: batterySave=%d cheats=%d",
-                    saveLoaded ? 1 : 0,
-                    cheatsLoaded ? 1 : 0);
-
-                core->setAudioBufferSize(core, static_cast<size_t>(g_rt.options.audioBufferSize));
-                core->desiredVideoDimensions(core, &g_rt.videoWidth, &g_rt.videoHeight);
-
-                // 关键：必须在 reset() 之前挂载稳定视频缓冲，确保 mGBA 启用软件视频渲染器。
-                const size_t pixelCount =
-                    static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight;
-                if (g_rt.scratchBuffer.size() < pixelCount) {
-                    g_rt.scratchBuffer.resize(pixelCount);
-                }
-                core->setVideoBuffer(
-                    core,
-                    g_rt.scratchBuffer.data(),
-                    g_rt.videoWidth);
-                LOGI(
-                    "Video buffer attached before reset: %ux%u",
-                    g_rt.videoWidth,
-                    g_rt.videoHeight);
-
-                core->reset(core);
-                core->opts.mute = false;
-                core->opts.volume = 0x100;
-                mCoreLoadConfig(core);
-                LOGI("Core reset complete (vol=%d mute=%d)", core->opts.volume, core->opts.mute ? 1 : 0);
-
-                unsigned freq = core->frequency(core);
-                blip_t* left = core->getAudioChannel(core, 0);
-                blip_t* right = core->getAudioChannel(core, 1);
-                const int32_t outSr = g_rt.options.audioSampleRate;
-                if (left) blip_set_rates(left, freq, outSr);
-                if (right) blip_set_rates(right, freq, outSr);
-                LOGI("Audio channels ready: core=%u Hz output=%d Hz", freq, outSr);
-
-                g_rt.core = core;
-                outArr[0] = 1;
-                outArr[1] = static_cast<int>(g_rt.videoWidth);
-                outArr[2] = static_cast<int>(g_rt.videoHeight);
-                LOGI("ROM ready: %s (%ux%u)", romPath.c_str(), g_rt.videoWidth, g_rt.videoHeight);
-            } else {
-                core->deinit(core);
-                LOGE("mCoreLoadFile failed: %s", romPath.c_str());
-            }
-        } else {
-            LOGE("mCoreFind failed: %s", romPath.c_str());
-        }
+    if (loadRomIntoSlot(0, romPath, saveDir, outArr[1], outArr[2])) {
+        outArr[0] = 1;
     }
+    g_rt.activeAudioSlot.store(0, std::memory_order_relaxed);
 
     jintArray result = env->NewIntArray(3);
     env->SetIntArrayRegion(result, 0, 3, outArr);
     return result;
 }
 
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_alphagba_emu_MainActivity_nativeLoadDualRoms(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring topRomJ,
+    jstring topSaveJ,
+    jstring bottomRomJ,
+    jstring bottomSaveJ) {
+    stopLoopInternal();
+    detachDualLockstep();
+
+    auto toStr = [env](jstring j) {
+        const char* c = env->GetStringUTFChars(j, nullptr);
+        std::string s(c ? c : "");
+        env->ReleaseStringUTFChars(j, c);
+        return s;
+    };
+    const std::string topRom = toStr(topRomJ);
+    const std::string topSave = toStr(topSaveJ);
+    const std::string botRom = toStr(bottomRomJ);
+    const std::string botSave = toStr(bottomSaveJ);
+
+    int outArr[5] = {0, 240, 160, 240, 160};
+    const bool ok0 = loadRomIntoSlot(0, topRom, topSave, outArr[1], outArr[2]);
+    const bool ok1 = loadRomIntoSlot(1, botRom, botSave, outArr[3], outArr[4]);
+    outArr[0] = (ok0 && ok1) ? 1 : 0;
+    g_rt.activeAudioSlot.store(0, std::memory_order_relaxed);
+
+    jintArray result = env->NewIntArray(5);
+    env->SetIntArrayRegion(result, 0, 5, outArr);
+    return result;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeStartLoop(JNIEnv* /*env*/, jobject /*thiz*/) {
-    LOGI("nativeStartLoop requested");
     stopLoopInternal();
     startAudioEngine();
-    g_rt.paused.store(false, std::memory_order_release);
-    g_rt.running.store(true, std::memory_order_release);
-    g_rt.emuThread = std::thread(emulationLoop);
+    g_rt.slots[0].paused.store(false, std::memory_order_release);
+    g_rt.slots[0].running.store(true, std::memory_order_release);
+    g_rt.slots[0].emuThread = std::thread(emulationLoop, &g_rt.slots[0]);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_alphagba_emu_MainActivity_nativeStartDualLoop(JNIEnv* /*env*/, jobject /*thiz*/) {
+    stopLoopInternal();
+    attachDualLockstep();
+    startAudioEngine();
+    for (int i = 0; i < 2; ++i) {
+        g_rt.slots[i].paused.store(false, std::memory_order_release);
+        g_rt.slots[i].running.store(true, std::memory_order_release);
+        g_rt.slots[i].emuThread = std::thread(emulationLoop, &g_rt.slots[i]);
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativePause(JNIEnv* /*env*/, jobject /*thiz*/) {
-    LOGI("nativePause");
-    g_rt.paused.store(true, std::memory_order_release);
+    g_rt.slots[0].paused.store(true, std::memory_order_release);
+    g_rt.slots[1].paused.store(true, std::memory_order_release);
+    g_lockstep.cv.notify_all();
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeResume(JNIEnv* /*env*/, jobject /*thiz*/) {
-    LOGI("nativeResume");
-    g_rt.paused.store(false, std::memory_order_release);
+    g_rt.slots[0].paused.store(false, std::memory_order_release);
+    if (g_rt.slots[1].core) {
+        g_rt.slots[1].paused.store(false, std::memory_order_release);
+    }
+    g_lockstep.cv.notify_all();
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeReset(JNIEnv* /*env*/, jobject /*thiz*/) {
-    LOGI("nativeReset");
-    std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-    if (g_rt.core) {
-        const size_t pixelCount =
-            static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight;
-        if (g_rt.scratchBuffer.size() < pixelCount) {
-            g_rt.scratchBuffer.resize(pixelCount);
+    std::lock_guard<std::mutex> lock(g_rt.slots[0].coreMutex);
+    if (g_rt.slots[0].core) {
+        const size_t pixelCount = static_cast<size_t>(g_rt.slots[0].videoWidth) * g_rt.slots[0].videoHeight;
+        if (g_rt.slots[0].scratchBuffer.size() < pixelCount) {
+            g_rt.slots[0].scratchBuffer.resize(pixelCount);
         }
-        g_rt.core->setVideoBuffer(g_rt.core, g_rt.scratchBuffer.data(), g_rt.videoWidth);
-        g_rt.core->reset(g_rt.core);
-        LOGI("Core reset complete");
+        g_rt.slots[0].core->setVideoBuffer(g_rt.slots[0].core, g_rt.slots[0].scratchBuffer.data(), g_rt.slots[0].videoWidth);
+        g_rt.slots[0].core->reset(g_rt.slots[0].core);
     }
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeUnload(JNIEnv* /*env*/, jobject /*thiz*/) {
     LOGI("nativeUnload");
-    g_rt.paused.store(true, std::memory_order_release);
-    g_rt.running.store(false, std::memory_order_release);
+    g_rt.slots[0].paused.store(true, std::memory_order_release);
+    g_rt.slots[1].paused.store(true, std::memory_order_release);
+    g_rt.slots[0].running.store(false, std::memory_order_release);
+    g_rt.slots[1].running.store(false, std::memory_order_release);
+    g_lockstep.aborted.store(true, std::memory_order_release);
+    g_lockstep.cv.notify_all();
     stopAudioEngine();
     stopLoopInternal();
-    std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-    if (g_rt.core) {
-        g_rt.core->deinit(g_rt.core);
-        g_rt.core = nullptr;
-        LOGI("Core deinitialized");
+    detachDualLockstep();
+    for (int i = 0; i < 2; ++i) {
+        std::lock_guard<std::mutex> lock(g_rt.slots[i].coreMutex);
+        if (g_rt.slots[i].core) {
+            g_rt.slots[i].core->deinit(g_rt.slots[i].core);
+            g_rt.slots[i].core = nullptr;
+        }
     }
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_alphagba_emu_MainActivity_nativeSetActiveSlot(JNIEnv* /*env*/, jobject /*thiz*/, jint slot) {
+    g_rt.activeAudioSlot.store(slot == 1 ? 1 : 0, std::memory_order_relaxed);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSetSpeed(JNIEnv* /*env*/, jobject /*thiz*/, jdouble speed) {
-    LOGI("Speed multiplier: %.2fx", speed);
     g_rt.speedMultiplier.store(speed, std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSetKeys(JNIEnv* /*env*/, jobject /*thiz*/, jint mask) {
-    g_rt.keyMask.store(static_cast<uint16_t>(mask), std::memory_order_relaxed);
+    g_rt.slots[0].keyMask.store(static_cast<uint16_t>(mask), std::memory_order_relaxed);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_alphagba_emu_MainActivity_nativeSetSlotKeys(JNIEnv* /*env*/, jobject /*thiz*/, jint slot, jint mask) {
+    g_rt.slots[slot == 1 ? 1 : 0].keyMask.store(static_cast<uint16_t>(mask), std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSaveState(JNIEnv* /*env*/, jobject /*thiz*/, jint slot) {
-    std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-    if (!g_rt.core) {
-        LOGW("saveState(%d) ignored: no core loaded", slot);
-        return JNI_FALSE;
-    }
-    const bool ok = mCoreSaveState(g_rt.core, slot, SAVESTATE_ALL);
-    if (ok) {
-        g_rt.pendingThumbSlot.store(slot, std::memory_order_relaxed);
-    }
-    LOGI("saveState(%d): %s", slot, ok ? "ok" : "failed");
+    std::lock_guard<std::mutex> lock(g_rt.slots[0].coreMutex);
+    if (!g_rt.slots[0].core) return JNI_FALSE;
+    const bool ok = mCoreSaveState(g_rt.slots[0].core, slot, SAVESTATE_ALL);
+    if (ok) g_rt.slots[0].pendingThumbSlot.store(slot, std::memory_order_relaxed);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_alphagba_emu_MainActivity_nativeSaveSlotState(JNIEnv* /*env*/, jobject /*thiz*/, jint coreSlot, jint stateSlot) {
+    const int idx = (coreSlot == 1) ? 1 : 0;
+    std::lock_guard<std::mutex> lock(g_rt.slots[idx].coreMutex);
+    if (!g_rt.slots[idx].core) return JNI_FALSE;
+    const bool ok = mCoreSaveState(g_rt.slots[idx].core, stateSlot, SAVESTATE_ALL);
+    if (ok) g_rt.slots[idx].pendingThumbSlot.store(stateSlot, std::memory_order_relaxed);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_alphagba_emu_MainActivity_nativeLoadState(JNIEnv* /*env*/, jobject /*thiz*/, jint slot) {
-    std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-    if (!g_rt.core) {
-        LOGW("loadState(%d) ignored: no core loaded", slot);
-        return JNI_FALSE;
-    }
-    const bool ok = mCoreLoadState(g_rt.core, slot, SAVESTATE_ALL);
-    LOGI("loadState(%d): %s", slot, ok ? "ok" : "failed");
-    return ok ? JNI_TRUE : JNI_FALSE;
+    std::lock_guard<std::mutex> lock(g_rt.slots[0].coreMutex);
+    if (!g_rt.slots[0].core) return JNI_FALSE;
+    return mCoreLoadState(g_rt.slots[0].core, slot, SAVESTATE_ALL) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_alphagba_emu_MainActivity_nativeLoadSlotState(JNIEnv* /*env*/, jobject /*thiz*/, jint coreSlot, jint stateSlot) {
+    const int idx = (coreSlot == 1) ? 1 : 0;
+    std::lock_guard<std::mutex> lock(g_rt.slots[idx].coreMutex);
+    if (!g_rt.slots[idx].core) return JNI_FALSE;
+    return mCoreLoadState(g_rt.slots[idx].core, stateSlot, SAVESTATE_ALL) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_alphagba_emu_MainActivity_nativeFlushBatterySave(JNIEnv* /*env*/, jobject /*thiz*/) {
-    std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-    if (!g_rt.core) return JNI_FALSE;
-    // mCoreAutoloadSave 已将 .sav VFile 实时映射到磁盘；此处额外同步状态确保落盘
-    return JNI_TRUE;
+    std::lock_guard<std::mutex> lock(g_rt.slots[0].coreMutex);
+    return g_rt.slots[0].core ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSetMuted(JNIEnv* /*env*/, jobject /*thiz*/, jboolean muted) {
-    LOGI("Audio muted: %d", muted == JNI_TRUE ? 1 : 0);
     g_rt.audioMuted.store(muted == JNI_TRUE, std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSetVolume(JNIEnv* /*env*/, jobject /*thiz*/, jdouble volume) {
-    LOGI("Audio volume: %.2f", volume);
     g_rt.audioVolume.store(static_cast<float>(volume), std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeClearCheats(JNIEnv* /*env*/, jobject /*thiz*/) {
-    std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-    if (!g_rt.core) return;
-    struct mCheatDevice* device = g_rt.core->cheatDevice(g_rt.core);
-    if (device) {
-        mCheatSetsClear(&device->cheats);
-        LOGI("Cheats cleared");
-    }
+    std::lock_guard<std::mutex> lock(g_rt.slots[0].coreMutex);
+    if (!g_rt.slots[0].core) return;
+    struct mCheatDevice* device = g_rt.slots[0].core->cheatDevice(g_rt.slots[0].core);
+    if (device) mCheatSetsClear(&device->cheats);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -937,34 +1117,27 @@ Java_com_alphagba_emu_MainActivity_nativeAddCheat(
     env->ReleaseStringUTFChars(nameJ, nameC);
     env->ReleaseStringUTFChars(codeJ, codeC);
 
-    std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-    if (!g_rt.core || code.empty()) {
-        LOGW("addCheat ignored: core=%p codeEmpty=%d", g_rt.core, code.empty() ? 1 : 0);
-        return;
-    }
-    struct mCheatDevice* device = g_rt.core->cheatDevice(g_rt.core);
-    if (!device) {
-        LOGW("addCheat ignored: no cheat device");
-        return;
-    }
+    std::lock_guard<std::mutex> lock(g_rt.slots[0].coreMutex);
+    if (!g_rt.slots[0].core || code.empty()) return;
+    struct mCheatDevice* device = g_rt.slots[0].core->cheatDevice(g_rt.slots[0].core);
+    if (!device) return;
     struct mCheatSet* set = device->createSet(device, name.c_str());
     if (set) {
         mCheatAddLine(set, code.c_str(), 0);
         set->enabled = true;
         mCheatAddSet(device, set);
-        LOGI("Cheat added: %s", name.c_str());
-    } else {
-        LOGE("Failed to create cheat set: %s", name.c_str());
     }
 }
 
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_alphagba_emu_MainActivity_nativeGetMetrics(JNIEnv* env, jobject /*thiz*/) {
+    const int active = g_rt.activeAudioSlot.load(std::memory_order_relaxed);
+    const CoreSlot& s = g_rt.slots[active == 1 ? 1 : 0];
     double metrics[4] = {
-        g_rt.measuredFps.load(std::memory_order_relaxed),
-        g_rt.measuredSpeed.load(std::memory_order_relaxed),
-        static_cast<double>(g_rt.videoWidth),
-        static_cast<double>(g_rt.videoHeight),
+        s.measuredFps.load(std::memory_order_relaxed),
+        s.measuredSpeed.load(std::memory_order_relaxed),
+        static_cast<double>(s.videoWidth),
+        static_cast<double>(s.videoHeight),
     };
     jdoubleArray arr = env->NewDoubleArray(4);
     env->SetDoubleArrayRegion(arr, 0, 4, metrics);
@@ -1015,7 +1188,8 @@ Java_com_alphagba_emu_MainActivity_nativeApplyCoreOptions(
 
     bool sampleRateChanged = false;
     {
-        std::lock_guard<std::mutex> lock(g_rt.coreMutex);
+        std::lock_guard<std::mutex> lock0(g_rt.slots[0].coreMutex);
+        std::lock_guard<std::mutex> lock1(g_rt.slots[1].coreMutex);
         sampleRateChanged = (g_rt.options.audioSampleRate != audioSampleRate);
         g_rt.options.interframeBlending = (interframeBlending == JNI_TRUE);
         g_rt.options.frameskip = frameskip;
@@ -1034,8 +1208,10 @@ Java_com_alphagba_emu_MainActivity_nativeApplyCoreOptions(
         g_rt.linearFilter.store(!g_rt.options.crispPixelFilter, std::memory_order_relaxed);
         g_rt.frameskipMode.store(frameskip, std::memory_order_relaxed);
 
-        if (g_rt.core) {
-            applyOptionsToCoreLocked(g_rt.core);
+        for (int i = 0; i < 2; ++i) {
+            if (g_rt.slots[i].core) {
+                applyOptionsToCoreLocked(g_rt.slots[i].core);
+            }
         }
     }
 

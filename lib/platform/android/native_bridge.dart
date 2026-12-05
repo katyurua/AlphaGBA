@@ -7,6 +7,8 @@ import '../../core/services/debug_log_service.dart';
 
 typedef _NativeSetKeysC = Void Function(Uint16 mask);
 typedef _NativeSetKeysDart = void Function(int mask);
+typedef _NativeSetSlotKeysC = Void Function(Int32 slot, Uint16 mask);
+typedef _NativeSetSlotKeysDart = void Function(int slot, int mask);
 
 /// 负责与 Android 原生层（Kotlin SurfaceProducer + C++ NDK libalphagba_native.so）通信。
 /// 仅在 lib/platform/android/ 内部使用，对上层 UI 完全透明。
@@ -17,6 +19,7 @@ class NativeBridge {
       EventChannel('com.alphagba.emu/metrics');
 
   _NativeSetKeysDart? _ffiSetKeys;
+  _NativeSetSlotKeysDart? _ffiSetSlotKeys;
 
   void initFfi() {
     if (_ffiSetKeys != null || !Platform.isAndroid) return;
@@ -24,6 +27,9 @@ class NativeBridge {
       final lib = DynamicLibrary.open('libalphagba_native.so');
       _ffiSetKeys = lib.lookupFunction<_NativeSetKeysC, _NativeSetKeysDart>(
           'alphagba_set_keys');
+      _ffiSetSlotKeys =
+          lib.lookupFunction<_NativeSetSlotKeysC, _NativeSetSlotKeysDart>(
+              'alphagba_set_keys_for_slot');
     } catch (e) {
       // Fallback to MethodChannel if FFI symbol is unavailable in unit tests
       _ffiSetKeys = null;
@@ -40,6 +46,16 @@ class NativeBridge {
       fn(mask);
     } else {
       methodChannel.invokeMethod<void>('setKeys', {'mask': mask});
+    }
+  }
+
+  void setSlotKeysFast(int slot, int mask) {
+    final fn = _ffiSetSlotKeys;
+    if (fn != null) {
+      fn(slot, mask);
+    } else {
+      methodChannel.invokeMethod<void>(
+          'setSlotKeys', {'slot': slot, 'mask': mask});
     }
   }
 

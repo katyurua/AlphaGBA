@@ -70,6 +70,68 @@ class SettingsScreen extends StatelessWidget {
         builder: (context, settings, _) {
           return ListView(
             children: [
+              Container(
+                margin: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                decoration: BoxDecoration(
+                  color: Colors.amber.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: Colors.amber.withValues(alpha: 0.65),
+                    width: 1.4,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 10, 14, 2),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.science_rounded,
+                              color: Colors.amber, size: 20),
+                          const SizedBox(width: 8),
+                          Text(
+                            l10n.experimentalFeatures,
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleSmall
+                                ?.copyWith(
+                                  fontWeight: FontWeight.w800,
+                                  color: Colors.amber.shade700,
+                                ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.amber,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              l10n.experimentalBadge,
+                              style: const TextStyle(
+                                color: Colors.black87,
+                                fontSize: 10,
+                                fontWeight: FontWeight.w900,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    SwitchListTile(
+                      secondary: const Icon(Icons.splitscreen_rounded),
+                      title: Text(l10n.dualScreenLinkMode),
+                      subtitle: Text(l10n.dualScreenLinkDesc),
+                      value: settings.experimentalDualScreen,
+                      onChanged: (v) => settingsService.update(
+                        settings.copyWith(experimentalDualScreen: v),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
               _SectionHeader(title: l10n.sectionGeneral),
               ListTile(
                 leading: const Icon(Icons.language_rounded),

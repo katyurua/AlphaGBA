@@ -82,6 +82,15 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     }
   }
 
+  Future<void> _toggleOrientation(bool currentlyLandscape) async {
+    final s = widget.settingsService.notifier.value;
+    final nextMode = currentlyLandscape
+        ? ScreenOrientationMode.portrait
+        : ScreenOrientationMode.landscape;
+    await widget.settingsService.update(s.copyWith(orientationMode: nextMode));
+    await _applyOrientation();
+  }
+
   void _resetAutoSaveTimer() {
     _autoSaveTimer?.cancel();
     final sec = widget.settingsService.notifier.value.autoSaveIntervalSec;
@@ -650,8 +659,10 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         final hudBar = _QuickHudBar(
           paused: _paused,
           showFps: settings.showFps,
+          isLandscape: isLandscape,
           metricsStream: widget.engine.controller.metricsStream,
           onBack: () => Navigator.of(context).pop(),
+          onToggleOrientation: () => _toggleOrientation(isLandscape),
           onTogglePause: _togglePause,
           onEditLayout: () => _enterLayoutEditor(isLandscape),
           onSaveStates: _openSaveStatesSheet,
@@ -679,91 +690,110 @@ class _EmulatorScreenState extends State<EmulatorScreen>
             backgroundColor: palette.shellBackground,
             body: SafeArea(
               child: isLandscape
-                  ? Stack(
+                  ? Column(
                       children: [
-                        Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Flexible(
-                                child: Container(
-                                  padding: const EdgeInsets.all(8),
-                                  decoration: BoxDecoration(
-                                    color: palette.bezelColor,
-                                    borderRadius: BorderRadius.circular(14),
-                                    border: Border.all(
-                                      color: Colors.white.withValues(alpha: 0.12),
-                                      width: 1.2,
+                        if (!_editingLayout) hudBar,
+                        Expanded(
+                          child: LayoutBuilder(
+                            builder: (context, constraints) {
+                              final vw = widget.engine.renderer.videoWidth.value;
+                              final vh = widget.engine.renderer.videoHeight.value;
+                              final aspect = vh > 0 ? vw / vh : 1.5;
+                              final maxBezelH =
+                                  (constraints.maxHeight - 44).clamp(100.0, constraints.maxHeight);
+                              final innerH = (maxBezelH - 16).clamp(80.0, maxBezelH);
+                              final bezelW = innerH * aspect + 16;
+
+                              return Stack(
+                                children: [
+                                  Center(
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Flexible(
+                                          child: Container(
+                                            padding: const EdgeInsets.all(8),
+                                            decoration: BoxDecoration(
+                                              color: palette.bezelColor,
+                                              borderRadius: BorderRadius.circular(14),
+                                              border: Border.all(
+                                                color: Colors.white.withValues(alpha: 0.12),
+                                                width: 1.2,
+                                              ),
+                                              boxShadow: [
+                                                BoxShadow(
+                                                  color: Colors.black.withValues(alpha: 0.52),
+                                                  blurRadius: 18,
+                                                  offset: const Offset(0, 8),
+                                                ),
+                                              ],
+                                            ),
+                                            child: screenWidget,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 6),
+                                        ConstrainedBox(
+                                          constraints:
+                                              const BoxConstraints(maxWidth: 320),
+                                          child: speedBar,
+                                        ),
+                                      ],
                                     ),
-                                    boxShadow: [
-                                      BoxShadow(
-                                        color: Colors.black.withValues(alpha: 0.52),
-                                        blurRadius: 18,
-                                        offset: const Offset(0, 8),
-                                      ),
-                                    ],
                                   ),
-                                  child: screenWidget,
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              ConstrainedBox(
-                                constraints:
-                                    const BoxConstraints(maxWidth: 320),
-                                child: speedBar,
-                              ),
-                            ],
+                                  if (showTouch)
+                                    Positioned.fill(
+                                      child: VirtualController(
+                                        input: widget.engine.input,
+                                        palette: palette,
+                                        hapticEnabled: settings.hapticFeedback,
+                                        opacity: settings.controllerOpacity,
+                                        turboALabel: l10n.turboA,
+                                        turboBLabel: l10n.turboB,
+                                        layouts: settings.customLayouts,
+                                        editingMode: _editingLayout,
+                                        selectedGroupKey: _selectedControlKey,
+                                        onSelectGroup: (k) =>
+                                            setState(() => _selectedControlKey = k),
+                                        onUpdatePlacement: _updatePlacement,
+                                        isLandscape: true,
+                                        landscapeBezelWidth: bezelW,
+                                      ),
+                                    )
+                                  else
+                                    Positioned(
+                                      bottom: 12,
+                                      right: 12,
+                                      child: FloatingActionButton.small(
+                                        onPressed: () =>
+                                            setState(() => _hideTouchForGamepad = false),
+                                        tooltip: l10n.showTouchControls,
+                                        child: const Icon(Icons.gamepad_rounded),
+                                      ),
+                                    ),
+                                  if (_editingLayout)
+                                    Positioned(
+                                      top: 4,
+                                      left: 0,
+                                      right: 0,
+                                      child: _LayoutEditorBar(
+                                        l10n: l10n,
+                                        selectedPlacement: _selectedControlKey != null
+                                            ? settings.placementFor(_selectedControlKey!)
+                                            : const ControlPlacement(),
+                                        onScaleChanged: (s) {
+                                          if (_selectedControlKey != null) {
+                                            final cur = settings.placementFor(_selectedControlKey!);
+                                            _updatePlacement(_selectedControlKey!, cur.copyWith(scale: s));
+                                          }
+                                        },
+                                        onReset: () => _resetOrientationLayout(isLandscape),
+                                        onDone: _exitLayoutEditor,
+                                      ),
+                                    ),
+                                ],
+                              );
+                            },
                           ),
-                        ),
-                        if (showTouch)
-                          Positioned.fill(
-                            child: VirtualController(
-                              input: widget.engine.input,
-                              palette: palette,
-                              hapticEnabled: settings.hapticFeedback,
-                              opacity: settings.controllerOpacity,
-                              turboALabel: l10n.turboA,
-                              turboBLabel: l10n.turboB,
-                              layouts: settings.customLayouts,
-                              editingMode: _editingLayout,
-                              selectedGroupKey: _selectedControlKey,
-                              onSelectGroup: (k) =>
-                                  setState(() => _selectedControlKey = k),
-                              onUpdatePlacement: _updatePlacement,
-                              isLandscape: true,
-                            ),
-                          )
-                        else
-                          Positioned(
-                            bottom: 12,
-                            right: 12,
-                            child: FloatingActionButton.small(
-                              onPressed: () =>
-                                  setState(() => _hideTouchForGamepad = false),
-                              tooltip: l10n.showTouchControls,
-                              child: const Icon(Icons.gamepad_rounded),
-                            ),
-                          ),
-                        Positioned(
-                          top: 6,
-                          left: 0,
-                          right: 0,
-                          child: _editingLayout
-                              ? _LayoutEditorBar(
-                                  l10n: l10n,
-                                  selectedPlacement: _selectedControlKey != null
-                                      ? settings.placementFor(_selectedControlKey!)
-                                      : const ControlPlacement(),
-                                  onScaleChanged: (s) {
-                                    if (_selectedControlKey != null) {
-                                      final cur = settings.placementFor(_selectedControlKey!);
-                                      _updatePlacement(_selectedControlKey!, cur.copyWith(scale: s));
-                                    }
-                                  },
-                                  onReset: () => _resetOrientationLayout(isLandscape),
-                                  onDone: _exitLayoutEditor,
-                                )
-                              : hudBar,
                         ),
                       ],
                     )
@@ -948,8 +978,10 @@ class _SpeedSelectorBar extends StatelessWidget {
 class _QuickHudBar extends StatelessWidget {
   final bool paused;
   final bool showFps;
+  final bool isLandscape;
   final Stream<EmulatorMetrics> metricsStream;
   final VoidCallback onBack;
+  final VoidCallback onToggleOrientation;
   final VoidCallback onTogglePause;
   final VoidCallback onEditLayout;
   final VoidCallback onSaveStates;
@@ -960,8 +992,10 @@ class _QuickHudBar extends StatelessWidget {
   const _QuickHudBar({
     required this.paused,
     required this.showFps,
+    required this.isLandscape,
     required this.metricsStream,
     required this.onBack,
+    required this.onToggleOrientation,
     required this.onTogglePause,
     required this.onEditLayout,
     required this.onSaveStates,
@@ -972,12 +1006,21 @@ class _QuickHudBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+    final iconSize = isLandscape ? 20.0 : 24.0;
+    final density = isLandscape ? VisualDensity.compact : VisualDensity.standard;
+    final pad = isLandscape
+        ? const EdgeInsets.symmetric(horizontal: 6, vertical: 0)
+        : const EdgeInsets.symmetric(horizontal: 8, vertical: 2);
+
+    return Container(
+      height: isLandscape ? 38 : null,
+      padding: pad,
       child: Row(
         children: [
           IconButton(
             icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
+            iconSize: iconSize,
+            visualDensity: density,
             onPressed: onBack,
           ),
           if (showFps)
@@ -987,8 +1030,10 @@ class _QuickHudBar extends StatelessWidget {
                 final m = snap.data;
                 if (m == null) return const SizedBox.shrink();
                 return Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: isLandscape ? 7 : 8,
+                    vertical: isLandscape ? 3 : 4,
+                  ),
                   decoration: BoxDecoration(
                     color: Colors.black.withValues(alpha: 0.45),
                     borderRadius: BorderRadius.circular(10),
@@ -1007,29 +1052,51 @@ class _QuickHudBar extends StatelessWidget {
           const Spacer(),
           IconButton(
             icon: Icon(
+              isLandscape
+                  ? Icons.stay_current_portrait_rounded
+                  : Icons.stay_current_landscape_rounded,
+              color: Colors.white,
+            ),
+            iconSize: iconSize,
+            visualDensity: density,
+            tooltip: l10n.toggleOrientation,
+            onPressed: onToggleOrientation,
+          ),
+          IconButton(
+            icon: Icon(
               paused ? Icons.play_arrow_rounded : Icons.pause_rounded,
               color: Colors.white,
             ),
+            iconSize: iconSize,
+            visualDensity: density,
             tooltip: paused ? l10n.resume : l10n.pause,
             onPressed: onTogglePause,
           ),
           IconButton(
             icon: const Icon(Icons.open_with_rounded, color: Colors.white),
+            iconSize: iconSize,
+            visualDensity: density,
             tooltip: l10n.editLayout,
             onPressed: onEditLayout,
           ),
           IconButton(
             icon: const Icon(Icons.save_rounded, color: Colors.white),
+            iconSize: iconSize,
+            visualDensity: density,
             tooltip: l10n.saveStates,
             onPressed: onSaveStates,
           ),
           IconButton(
             icon: const Icon(Icons.code_rounded, color: Colors.white),
+            iconSize: iconSize,
+            visualDensity: density,
             tooltip: l10n.cheatsTitle,
             onPressed: onCheats,
           ),
           IconButton(
             icon: const Icon(Icons.tune_rounded, color: Colors.white),
+            iconSize: iconSize,
+            visualDensity: density,
             tooltip: l10n.settingsTitle,
             onPressed: onSettings,
           ),

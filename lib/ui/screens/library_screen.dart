@@ -8,6 +8,7 @@ import '../../core/services/library_service.dart';
 import '../../core/services/settings_service.dart';
 import '../../l10n/app_localizations.dart';
 import '../widgets/app_toast.dart';
+import 'dual_emulator_screen.dart';
 import 'emulator_screen.dart';
 import 'settings_screen.dart';
 
@@ -74,7 +75,172 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
   }
 
+
+  Future<void> _showDualLaunchDialog({RomEntry? initialTop}) async {
+    if (_games.isEmpty) return;
+    final l10n = AppLocalizations.of(context)!;
+    RomEntry top = initialTop ?? _games.first;
+    RomEntry bottom = initialTop ?? _games.first;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final isSame = top.id == bottom.id || top.romPath == bottom.romPath;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.science_rounded, color: Colors.amber),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          l10n.dualLaunchTitle,
+                          style: Theme.of(ctx)
+                              .textTheme
+                              .titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.amber,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          l10n.experimentalBadge,
+                          style: const TextStyle(
+                            color: Colors.black87,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w900,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    l10n.dualTopScreen,
+                    style: Theme.of(ctx)
+                        .textTheme
+                        .labelLarge
+                        ?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 4),
+                  DropdownButtonFormField<String>(
+                    value: top.id,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    items: _games
+                        .map((g) => DropdownMenuItem(
+                              value: g.id,
+                              child: Text(g.title,
+                                  overflow: TextOverflow.ellipsis),
+                            ))
+                        .toList(),
+                    onChanged: (id) {
+                      final found = _games.where((g) => g.id == id).firstOrNull;
+                      if (found != null) setSheetState(() => top = found);
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    l10n.dualBottomScreen,
+                    style: Theme.of(ctx)
+                        .textTheme
+                        .labelLarge
+                        ?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 4),
+                  DropdownButtonFormField<String>(
+                    value: bottom.id,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    items: _games
+                        .map((g) => DropdownMenuItem(
+                              value: g.id,
+                              child: Text(g.title,
+                                  overflow: TextOverflow.ellipsis),
+                            ))
+                        .toList(),
+                    onChanged: (id) {
+                      final found = _games.where((g) => g.id == id).firstOrNull;
+                      if (found != null) setSheetState(() => bottom = found);
+                    },
+                  ),
+                  if (isSame) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: Colors.amber.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                            color: Colors.amber.withValues(alpha: 0.5)),
+                      ),
+                      child: Text(
+                        l10n.dualSameRomHint,
+                        style: Theme.of(ctx).textTheme.bodySmall,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    icon: const Icon(Icons.cable_rounded),
+                    label: Text(l10n.dualStartPlay),
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      RomEntry bottomReady = bottom;
+                      if (top.id == bottom.id ||
+                          top.romPath == bottom.romPath) {
+                        bottomReady = await widget.libraryService
+                            .duplicateRomForDualPlay(top);
+                        await _refresh();
+                      }
+                      await widget.libraryService.markPlayed(top.id);
+                      await widget.libraryService.markPlayed(bottomReady.id);
+                      if (!mounted) return;
+                      await Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => DualEmulatorScreen(
+                            topRom: top,
+                            bottomRom: bottomReady,
+                            engine: widget.engine,
+                            settingsService: widget.settingsService,
+                          ),
+                        ),
+                      );
+                      await _refresh();
+                    },
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> _launchGame(RomEntry entry) async {
+    if (widget.settingsService.notifier.value.experimentalDualScreen) {
+      await _showDualLaunchDialog(initialTop: entry);
+      return;
+    }
     await widget.libraryService.markPlayed(entry.id);
     if (!mounted) return;
     await Navigator.of(context).push(
@@ -262,6 +428,44 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
           body: Column(
             children: [
+              if (settings.experimentalDualScreen && _games.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                  child: Material(
+                    color: Colors.amber.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(12),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: () => _showDualLaunchDialog(),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 10),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                              color: Colors.amber.withValues(alpha: 0.6)),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.science_rounded,
+                                color: Colors.amber, size: 20),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                l10n.dualModeBanner,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodySmall
+                                    ?.copyWith(fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                            const Icon(Icons.chevron_right_rounded),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               if (lastPlayed != null && _query.isEmpty && _filter == null)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
@@ -554,6 +758,33 @@ class _GameCard extends StatelessWidget {
                           Icons.sports_esports_rounded,
                           size: 48,
                           color: Colors.white.withValues(alpha: 0.85),
+                        ),
+                      ),
+                    if (game.copyLabel != null && game.copyLabel!.isNotEmpty)
+                      Positioned(
+                        top: 8,
+                        left: 8,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: Colors.amberAccent,
+                            borderRadius: BorderRadius.circular(8),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.35),
+                                blurRadius: 4,
+                              ),
+                            ],
+                          ),
+                          child: Text(
+                            game.copyLabel!,
+                            style: const TextStyle(
+                              color: Colors.black87,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w900,
+                            ),
+                          ),
                         ),
                       ),
                     if (game.gameCode != null)

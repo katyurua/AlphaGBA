@@ -29,6 +29,7 @@ class RomEntry {
   final String saveDir;
   final GamePlatform platform;
   final String? gameCode;
+  final String? copyLabel;
   final DateTime addedAt;
   final DateTime? lastPlayedAt;
 
@@ -39,6 +40,7 @@ class RomEntry {
     required this.saveDir,
     required this.platform,
     this.gameCode,
+    this.copyLabel,
     required this.addedAt,
     this.lastPlayedAt,
   });
@@ -55,6 +57,7 @@ class RomEntry {
       saveDir: saveDir,
       platform: platform,
       gameCode: gameCode ?? this.gameCode,
+      copyLabel: copyLabel,
       addedAt: addedAt,
       lastPlayedAt: lastPlayedAt ?? this.lastPlayedAt,
     );
@@ -67,6 +70,7 @@ class RomEntry {
         'saveDir': saveDir,
         'platform': platform.name,
         'gameCode': gameCode,
+        'copyLabel': copyLabel,
         'addedAt': addedAt.toIso8601String(),
         'lastPlayedAt': lastPlayedAt?.toIso8601String(),
       };
@@ -82,6 +86,7 @@ class RomEntry {
         orElse: () => GamePlatform.gba,
       ),
       gameCode: json['gameCode'] as String?,
+      copyLabel: json['copyLabel'] as String?,
       addedAt: DateTime.parse(json['addedAt'] as String),
       lastPlayedAt: json['lastPlayedAt'] != null
           ? DateTime.parse(json['lastPlayedAt'] as String)

@@ -216,5 +216,19 @@
   "skinPearlBlue": "GBA SP Pearl Blue",
   "skinPearlPink": "GBA SP Pearl Pink",
   "skinNesClassic": "GBA SP NES / Famicom",
-  "skinPikachuYellow": "GBA SP Pikachu"
+  "skinPikachuYellow": "GBA SP Pikachu",
+  "toggleOrientation": "Switch Portrait / Landscape",
+  "experimentalFeatures": "Experimental Features",
+  "experimentalBadge": "EXPERIMENTAL",
+  "dualScreenLinkMode": "Dual-Screen Link Play",
+  "dualScreenLinkDesc": "Run two instances (Top & Bottom) with local link-cable sync. Translucent overlay controls; tap either screen to switch active control.",
+  "dualLaunchTitle": "Dual-Screen Link Launcher",
+  "dualTopScreen": "Top Screen (P1)",
+  "dualBottomScreen": "Bottom Screen (P2)",
+  "dualSameRomHint": "Selecting the same ROM automatically creates an isolated copy (copyN) with separate saves.",
+  "dualStartPlay": "Launch Dual Link",
+  "dualActiveTop": "Active: Top P1",
+  "dualActiveBottom": "Active: Bottom P2",
+  "dualLinkConnected": "Link Cable Active",
+  "dualModeBanner": "Dual-Screen Link Mode ON · Tap any game to pair Top & Bottom"
 }

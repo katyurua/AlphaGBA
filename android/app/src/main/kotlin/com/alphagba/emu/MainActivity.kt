@@ -58,6 +58,9 @@ class MainActivity : FlutterActivity() {
     private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
     private var textureWidth = 240
     private var textureHeight = 160
+    private val slotProducers = arrayOfNulls<TextureRegistry.SurfaceProducer>(2)
+    private val slotWidths = intArrayOf(240, 240)
+    private val slotHeights = intArrayOf(160, 160)
     private var metricsSink: EventChannel.EventSink? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var metricsRunnable: Runnable? = null
@@ -73,8 +76,15 @@ class MainActivity : FlutterActivity() {
     private external fun nativeUnload()
     private external fun nativeSetSpeed(speed: Double)
     private external fun nativeSetKeys(mask: Int)
+    private external fun nativeSetSlotSurface(slot: Int, surface: Surface?, width: Int, height: Int)
+    private external fun nativeLoadDualRoms(topRomPath: String, topSaveDir: String, bottomRomPath: String, bottomSaveDir: String): IntArray
+    private external fun nativeStartDualLoop()
+    private external fun nativeSetActiveSlot(slot: Int)
+    private external fun nativeSetSlotKeys(slot: Int, mask: Int)
     private external fun nativeSaveState(slot: Int): Boolean
     private external fun nativeLoadState(slot: Int): Boolean
+    private external fun nativeSaveSlotState(coreSlot: Int, stateSlot: Int): Boolean
+    private external fun nativeLoadSlotState(coreSlot: Int, stateSlot: Int): Boolean
     private external fun nativeFlushBatterySave(): Boolean
     private external fun nativeSetMuted(muted: Boolean)
     private external fun nativeSetVolume(volume: Double)
@@ -153,6 +163,98 @@ class MainActivity : FlutterActivity() {
                         surfaceProducer?.release()
                         surfaceProducer = null
                         result.success(null)
+                    }
+                    "createSlotTexture" -> {
+                        val slot = (call.argument<Int>("slot") ?: 0).coerceIn(0, 1)
+                        val w = call.argument<Int>("width") ?: 240
+                        val h = call.argument<Int>("height") ?: 160
+                        slotWidths[slot] = w
+                        slotHeights[slot] = h
+                        slotProducers[slot]?.release()
+                        val producer = flutterEngine.renderer.createSurfaceProducer()
+                        producer.setSize(w, h)
+                        producer.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
+                            override fun onSurfaceAvailable() {
+                                nativeSetSlotSurface(slot, producer.surface, slotWidths[slot], slotHeights[slot])
+                            }
+
+                            override fun onSurfaceCleanup() {
+                                nativeSetSlotSurface(slot, null, 0, 0)
+                            }
+                        })
+                        slotProducers[slot] = producer
+                        nativeSetSlotSurface(slot, producer.surface, w, h)
+                        result.success(producer.id())
+                    }
+                    "resizeSlotTexture" -> {
+                        val slot = (call.argument<Int>("slot") ?: 0).coerceIn(0, 1)
+                        val w = call.argument<Int>("width") ?: 240
+                        val h = call.argument<Int>("height") ?: 160
+                        slotWidths[slot] = w
+                        slotHeights[slot] = h
+                        slotProducers[slot]?.let { producer ->
+                            producer.setSize(w, h)
+                            nativeSetSlotSurface(slot, producer.surface, w, h)
+                        }
+                        result.success(null)
+                    }
+                    "disposeSlotTexture" -> {
+                        val slot = (call.argument<Int>("slot") ?: 0).coerceIn(0, 1)
+                        nativeSetSlotSurface(slot, null, 0, 0)
+                        slotProducers[slot]?.release()
+                        slotProducers[slot] = null
+                        result.success(null)
+                    }
+                    "loadDualRoms" -> {
+                        val topRom = call.argument<String>("topRomPath") ?: ""
+                        val topSave = call.argument<String>("topSaveDir") ?: ""
+                        val botRom = call.argument<String>("bottomRomPath") ?: ""
+                        val botSave = call.argument<String>("bottomSaveDir") ?: ""
+                        nativeExecutor.execute {
+                            val res = nativeLoadDualRoms(topRom, topSave, botRom, botSave)
+                            val ok = res.isNotEmpty() && res[0] == 1
+                            mainHandler.post {
+                                result.success(mapOf(
+                                    "ok" to ok,
+                                    "topWidth" to (if (res.size >= 5) res[1] else 240),
+                                    "topHeight" to (if (res.size >= 5) res[2] else 160),
+                                    "bottomWidth" to (if (res.size >= 5) res[3] else 240),
+                                    "bottomHeight" to (if (res.size >= 5) res[4] else 160),
+                                ))
+                            }
+                        }
+                    }
+                    "startDualLoop" -> {
+                        nativeStartDualLoop()
+                        startMetricsTimer()
+                        result.success(null)
+                    }
+                    "setActiveSlot" -> {
+                        val slot = (call.argument<Int>("slot") ?: 0).coerceIn(0, 1)
+                        nativeSetActiveSlot(slot)
+                        result.success(null)
+                    }
+                    "setSlotKeys" -> {
+                        val slot = (call.argument<Int>("slot") ?: 0).coerceIn(0, 1)
+                        val mask = call.argument<Int>("mask") ?: 0
+                        nativeSetSlotKeys(slot, mask)
+                        result.success(null)
+                    }
+                    "saveSlotState" -> {
+                        val coreSlot = (call.argument<Int>("coreSlot") ?: 0).coerceIn(0, 1)
+                        val stateSlot = call.argument<Int>("stateSlot") ?: 1
+                        nativeExecutor.execute {
+                            val ok = nativeSaveSlotState(coreSlot, stateSlot)
+                            mainHandler.post { result.success(ok) }
+                        }
+                    }
+                    "loadSlotState" -> {
+                        val coreSlot = (call.argument<Int>("coreSlot") ?: 0).coerceIn(0, 1)
+                        val stateSlot = call.argument<Int>("stateSlot") ?: 1
+                        nativeExecutor.execute {
+                            val ok = nativeLoadSlotState(coreSlot, stateSlot)
+                            mainHandler.post { result.success(ok) }
+                        }
                     }
                     "loadRom" -> {
                         val romPath = call.argument<String>("romPath") ?: ""
@@ -317,6 +419,11 @@ class MainActivity : FlutterActivity() {
         nativeSetSurface(null, 0, 0)
         surfaceProducer?.release()
         surfaceProducer = null
+        for (i in 0..1) {
+            nativeSetSlotSurface(i, null, 0, 0)
+            slotProducers[i]?.release()
+            slotProducers[i] = null
+        }
         super.onDestroy()
     }
 }

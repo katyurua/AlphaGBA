@@ -216,5 +216,19 @@
   "skinPearlBlue": "GBA SP 珍珠蓝",
   "skinPearlPink": "GBA SP 珍珠粉",
   "skinNesClassic": "GBA SP 红白机限定",
-  "skinPikachuYellow": "GBA SP 皮卡丘限定"
+  "skinPikachuYellow": "GBA SP 皮卡丘限定",
+  "toggleOrientation": "切换横竖屏",
+  "experimentalFeatures": "实验性功能",
+  "experimentalBadge": "实验性",
+  "dualScreenLinkMode": "上下双屏双开联机",
+  "dualScreenLinkDesc": "上下双屏同时运行两个游戏实例并支持同机联机，虚拟按键为半透明可遮挡浮层，点击屏幕切换激活控制。",
+  "dualLaunchTitle": "双屏双开联机启动",
+  "dualTopScreen": "上屏实例 (P1)",
+  "dualBottomScreen": "下屏实例 (P2)",
+  "dualSameRomHint": "若上下屏选择同一个游戏，将自动复制一份独立副本 (copyN) 并做好存档隔离。",
+  "dualStartPlay": "启动双屏联机",
+  "dualActiveTop": "控制中：上屏 P1",
+  "dualActiveBottom": "控制中：下屏 P2",
+  "dualLinkConnected": "同机联机已连接",
+  "dualModeBanner": "双屏双开联机已开启 · 点击任意游戏选择上下屏组合"
 }

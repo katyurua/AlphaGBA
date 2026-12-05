@@ -97,6 +97,7 @@ class EmulatorSettings {
   final bool sgbBorders;
   final int autoSaveIntervalSec; // 0 (off), 15, 30, 60
   final bool autoSaveLoadState; // manual toggle, default false
+  final bool experimentalDualScreen; // experimental dual-screen link mode
 
   const EmulatorSettings({
     this.localeCode,
@@ -125,6 +126,7 @@ class EmulatorSettings {
     this.sgbBorders = true,
     this.autoSaveIntervalSec = 30,
     this.autoSaveLoadState = false,
+    this.experimentalDualScreen = false,
   });
 
   ControlPlacement placementFor(String key) =>
@@ -158,6 +160,7 @@ class EmulatorSettings {
     bool? sgbBorders,
     int? autoSaveIntervalSec,
     bool? autoSaveLoadState,
+    bool? experimentalDualScreen,
   }) {
     return EmulatorSettings(
       localeCode: clearLocale ? null : (localeCode ?? this.localeCode),
@@ -189,6 +192,8 @@ class EmulatorSettings {
       sgbBorders: sgbBorders ?? this.sgbBorders,
       autoSaveIntervalSec: autoSaveIntervalSec ?? this.autoSaveIntervalSec,
       autoSaveLoadState: autoSaveLoadState ?? this.autoSaveLoadState,
+      experimentalDualScreen:
+          experimentalDualScreen ?? this.experimentalDualScreen,
     );
   }
 
@@ -233,6 +238,7 @@ class EmulatorSettings {
         'sgbBorders': sgbBorders,
         'autoSaveIntervalSec': autoSaveIntervalSec,
         'autoSaveLoadState': autoSaveLoadState,
+        'experimentalDualScreen': experimentalDualScreen,
       };
 
   factory EmulatorSettings.fromJson(Map<String, dynamic> json) {
@@ -285,6 +291,8 @@ class EmulatorSettings {
       autoSaveIntervalSec:
           (json['autoSaveIntervalSec'] as num?)?.toInt() ?? 30,
       autoSaveLoadState: json['autoSaveLoadState'] as bool? ?? false,
+      experimentalDualScreen:
+          json['experimentalDualScreen'] as bool? ?? false,
     );
   }
 }
