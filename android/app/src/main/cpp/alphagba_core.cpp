@@ -764,10 +764,9 @@ void emulationLoop(CoreSlot* slot) {
                 auto* gba = static_cast<struct GBA*>(slot->core->board);
                 if (gba && static_cast<int>(gba->sio.mode) != slot->lastSioMode) {
                     slot->lastSioMode = static_cast<int>(gba->sio.mode);
-                    LOGI("Slot %d SIO mode changed -> %d (driver=%p)",
+                    LOGI("Slot %d SIO mode changed -> %d",
                          slot->index,
-                         slot->lastSioMode,
-                         static_cast<void*>(gba->sio.driver));
+                         slot->lastSioMode);
                 }
             }
 
