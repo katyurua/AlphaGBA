@@ -139,6 +139,11 @@ class AboutScreen extends StatelessWidget {
             description: 'Native C/C++ ANativeWindow zero-copy surface & OpenSL ES audio.',
           ),
           const _LicenseTile(
+            name: 'libarchive (3.7.7) & XZ Utils / liblzma (5.4.7)',
+            license: 'New BSD License / 0BSD',
+            description: 'Native C/C++ multi-format archive extraction (.zip, .7z, .rar).',
+          ),
+          const _LicenseTile(
             name: 'file_picker / path_provider / shared_preferences / archive / ffi',
             license: 'MIT / BSD 3-Clause',
             description: 'ROM file import, ZIP extraction, settings persistence, and FFI bindings.',

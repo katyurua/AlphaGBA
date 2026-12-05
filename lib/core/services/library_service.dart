@@ -1,15 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:archive/archive_io.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../platform/android/native_bridge.dart';
 import '../models/rom_entry.dart';
 import 'debug_log_service.dart';
-
 
 class CoverImageInfo {
   final File file;
@@ -26,6 +25,7 @@ class CoverImageInfo {
 class LibraryService {
   static const _prefsKey = 'alphagba_rom_library_v1';
   static const _supportedExts = {'.gba', '.gbc', '.gb'};
+  static const _archiveExts = {'.zip', '.7z', '.rar'};
 
   Future<List<RomEntry>> loadLibrary() async {
     final prefs = await SharedPreferences.getInstance();
@@ -67,10 +67,8 @@ class LibraryService {
     final result = await FilePicker.platform.pickFiles(
       allowMultiple: true,
       type: FileType.custom,
-      allowedExtensions: ['gba', 'gbc', 'gb', 'zip'],
-      // Android 的 SAF 选择器可能不返回真实文件路径（unknown_path），
-      // 因此要求 file_picker 直接返回文件字节作为兜底。
-      withData: true,
+      allowedExtensions: ['gba', 'gbc', 'gb', 'zip', '7z', 'rar'],
+      withData: false,
     );
     if (result == null || result.files.isEmpty) {
       log.info('ROM picker cancelled or returned no files', source: 'Library');
@@ -89,46 +87,31 @@ class LibraryService {
 
     for (final file in result.files) {
       final ext = p.extension(file.name).toLowerCase();
-      if (ext != '.zip' && !_supportedExts.contains(ext)) {
+      if (!_archiveExts.contains(ext) && !_supportedExts.contains(ext)) {
         log.warn('Skipping unsupported file: ${file.name}', source: 'Library');
         continue;
       }
 
-      List<int>? bytes = file.bytes;
-      if (bytes == null && file.path != null) {
-        try {
-          bytes = await File(file.path!).readAsBytes();
-        } catch (e) {
-          log.warn(
-            'Failed to read ${file.path}: $e',
-            source: 'Library',
-          );
-        }
-      }
-      if (bytes == null) {
-        log.warn(
-          'Skipping ${file.name}: no path or bytes available',
-          source: 'Library',
-        );
+      final srcPath = file.path;
+      if (srcPath == null) {
+        log.warn('Skipping ${file.name}: no file path available',
+            source: 'Library');
         continue;
       }
-      log.debug(
-        'Processing ${file.name} (${bytes.length} bytes)',
-        source: 'Library',
-      );
 
       try {
-        if (ext == '.zip') {
-          final archive = ZipDecoder().decodeBytes(bytes);
-          for (final entry in archive) {
-            if (!entry.isFile) continue;
-            final innerExt = p.extension(entry.name).toLowerCase();
+        if (_archiveExts.contains(ext)) {
+          log.info('Extracting archive natively via libarchive: ${file.name}',
+              source: 'Library');
+          final extractedPaths =
+              await NativeBridge.methodChannel.invokeListMethod<String>(
+            'extractArchive',
+            {'archivePath': srcPath, 'destDir': romsDir.path},
+          );
+          for (final destPath in extractedPaths ?? const <String>[]) {
+            final innerExt = p.extension(destPath).toLowerCase();
             if (!_supportedExts.contains(innerExt)) continue;
-            final baseName = p.basename(entry.name);
-            final destPath = p.join(romsDir.path, baseName);
-            await File(destPath).writeAsBytes(entry.content as List<int>);
-            log.info('Extracted $baseName from ${file.name}',
-                source: 'Library');
+            log.info('Extracted ROM: $destPath', source: 'Library');
             if (!existingPaths.contains(destPath)) {
               final romEntry = _createEntry(destPath, savesDir.path, innerExt);
               imported.add(romEntry);
@@ -138,9 +121,10 @@ class LibraryService {
         } else {
           final baseName = p.basename(file.name);
           final destPath = p.join(romsDir.path, baseName);
-          await File(destPath).writeAsBytes(bytes);
-          log.info('Imported $baseName (${bytes.length} bytes)',
-              source: 'Library');
+          if (srcPath != destPath) {
+            await File(srcPath).copy(destPath);
+          }
+          log.info('Imported $baseName', source: 'Library');
           if (!existingPaths.contains(destPath)) {
             final romEntry = _createEntry(destPath, savesDir.path, ext);
             imported.add(romEntry);
@@ -205,13 +189,10 @@ class LibraryService {
     await _saveLibrary(updated);
   }
 
-
   File _manualCoverFile(RomEntry entry) {
     return File(p.join(entry.saveDir, 'covers', '${entry.id}.cover.bmp'));
   }
 
-  /// 解析游戏封面：优先使用手动指定的独立副本（原存档被删不受影响）；
-  /// 否则自动扫描 ss0..ss6 中最新修改的存档截图。
   CoverImageInfo? resolveCoverImage(RomEntry entry) {
     final manual = _manualCoverFile(entry);
     if (manual.existsSync()) {

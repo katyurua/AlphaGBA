@@ -4,7 +4,7 @@
   "libraryTitle": "游戏库",
   "importRom": "导入 ROM",
   "noGamesTitle": "暂无游戏",
-  "noGamesSubtitle": "点击右下角 + 导入 .gba、.gbc、.gb 或 .zip 游戏文件。",
+  "noGamesSubtitle": "点击右下角 + 导入 .gba、.gbc、.gb 或 .zip/.7z/.rar 压缩包游戏文件。",
   "filterAll": "全部",
   "filterGba": "GBA",
   "filterGbc": "GBC",

@@ -42,6 +42,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   Future<void> _refresh() async {
     final list = await widget.libraryService.loadLibrary();
+    for (final g in list) {
+      final cover = widget.libraryService.resolveCoverImage(g);
+      if (cover != null) {
+        await FileImage(cover.file).evict();
+      }
+    }
+    PaintingBinding.instance.imageCache.clear();
     if (mounted) {
       setState(() {
         _games = list;

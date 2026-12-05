@@ -8,6 +8,9 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -15,6 +18,39 @@ class MainActivity : FlutterActivity() {
             // mGBA is linked statically/bundled with libalphagba_native.so;
             // loading a missing standalone library throws UnsatisfiedLinkError.
             System.loadLibrary("alphagba_native")
+        }
+
+        private fun tryDecode(bytes: ByteArray, charsetName: String): String? {
+            return try {
+                val decoder = Charset.forName(charsetName)
+                    .newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                decoder.decode(ByteBuffer.wrap(bytes)).toString()
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        /// 将压缩包内原始路径字节准确解码为 UTF-8（自动识别 UTF-8、中文 GB18030/GBK、日文 Shift_JIS/MS932）
+        @JvmStatic
+        fun decodeArchivePath(bytes: ByteArray): String {
+            tryDecode(bytes, "UTF-8")?.let { return it }
+
+            val sjis = tryDecode(bytes, "MS932") ?: tryDecode(bytes, "Shift_JIS")
+            val gbk = tryDecode(bytes, "GB18030") ?: tryDecode(bytes, "GBK")
+
+            if (sjis != null && gbk == null) return sjis
+            if (gbk != null && sjis == null) return gbk
+            if (sjis != null && gbk != null) {
+                // 若解码结果包含日文平假名/片假名，优先判定为日文 Shift_JIS
+                val hasKana = sjis.any { ch ->
+                    val code = ch.code
+                    (code in 0x3040..0x309F) || (code in 0x30A0..0x30FF) || (code in 0xFF65..0xFF9F)
+                }
+                return if (hasKana) sjis else gbk
+            }
+            return String(bytes, Charsets.ISO_8859_1)
         }
     }
 
@@ -45,6 +81,7 @@ class MainActivity : FlutterActivity() {
     private external fun nativeGetMetrics(): DoubleArray
     private external fun nativeGetLogs(): String
     private external fun nativeClearLogs()
+    private external fun nativeExtractArchive(archivePath: String, destDir: String): Array<String>
     private external fun nativeApplyCoreOptions(
         interframeBlending: Boolean,
         frameskip: Int,
@@ -68,6 +105,18 @@ class MainActivity : FlutterActivity() {
                     "initialize" -> {
                         nativeInit()
                         result.success(null)
+                    }
+                    "extractArchive" -> {
+                        val archivePath = call.argument<String>("archivePath") ?: ""
+                        val destDir = call.argument<String>("destDir") ?: ""
+                        if (archivePath.isEmpty() || destDir.isEmpty()) {
+                            result.success(emptyList<String>())
+                        } else {
+                            Thread {
+                                val extracted = nativeExtractArchive(archivePath, destDir).toList()
+                                mainHandler.post { result.success(extracted) }
+                            }.start()
+                        }
                     }
                     "createTexture" -> {
                         textureWidth = call.argument<Int>("width") ?: 240

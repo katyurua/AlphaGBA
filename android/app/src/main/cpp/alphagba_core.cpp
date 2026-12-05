@@ -3,7 +3,12 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <archive.h>
+#include <archive_entry.h>
+#include <cctype>
+#include <cerrno>
 #include <jni.h>
+#include <sys/stat.h>
 
 #include <atomic>
 #include <chrono>
@@ -986,4 +991,164 @@ Java_com_alphagba_emu_MainActivity_nativeApplyCoreOptions(
     }
     LOGI("Core options applied (frameskip=%d, blending=%d, sr=%d, gb=%s)",
          frameskip, interframeBlending == JNI_TRUE ? 1 : 0, audioSampleRate, gbModel.c_str());
+}
+
+namespace {
+
+bool isSupportedRomExt(const std::string& path) {
+    const size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = path.substr(dot);
+    for (char& c : ext) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return ext == ".gba" || ext == ".gbc" || ext == ".gb";
+}
+
+bool mkdirRecursive(const std::string& dirPath) {
+    if (dirPath.empty()) return false;
+    std::string current;
+    current.reserve(dirPath.size());
+    for (size_t i = 0; i < dirPath.size(); ++i) {
+        const char ch = dirPath[i];
+        current.push_back(ch);
+        if (ch == '/' && current.size() > 1) {
+            if (mkdir(current.c_str(), 0755) != 0 && errno != EEXIST) {
+                return false;
+            }
+        }
+    }
+    if (mkdir(current.c_str(), 0755) != 0 && errno != EEXIST) {
+        return false;
+    }
+    return true;
+}
+
+std::string sanitizeRelativePath(const std::string& raw) {
+    std::string out;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t slash = raw.find_first_of("/\\", start);
+        if (slash == std::string::npos) slash = raw.size();
+        const std::string seg = raw.substr(start, slash - start);
+        if (!seg.empty() && seg != "." && seg != "..") {
+            if (!out.empty()) out.push_back('/');
+            out += seg;
+        }
+        start = slash + 1;
+    }
+    return out;
+}
+
+std::string decodeEntryPath(JNIEnv* env, jclass cls, jmethodID decodeMethod, struct archive_entry* entry) {
+    const char* utf8 = archive_entry_pathname_utf8(entry);
+    if (utf8 && utf8[0] != '\0') {
+        std::string s(utf8);
+        // 若 libarchive 未含 U+FFFD 替换符，直接信任 UTF-8
+        if (s.find("\xEF\xBF\xBD") == std::string::npos) {
+            return s;
+        }
+    }
+    const char* raw = archive_entry_pathname(entry);
+    if (!raw || raw[0] == '\0') return "";
+    const jsize len = static_cast<jsize>(std::strlen(raw));
+    jbyteArray arr = env->NewByteArray(len);
+    env->SetByteArrayRegion(arr, 0, len, reinterpret_cast<const jbyte*>(raw));
+    auto decodedJ = static_cast<jstring>(env->CallStaticObjectMethod(cls, decodeMethod, arr));
+    env->DeleteLocalRef(arr);
+    if (!decodedJ) return std::string(raw);
+    const char* decodedC = env->GetStringUTFChars(decodedJ, nullptr);
+    std::string out(decodedC ? decodedC : raw);
+    env->ReleaseStringUTFChars(decodedJ, decodedC);
+    env->DeleteLocalRef(decodedJ);
+    return out;
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_alphagba_emu_MainActivity_nativeExtractArchive(
+    JNIEnv* env,
+    jobject thiz,
+    jstring archivePathJ,
+    jstring destDirJ) {
+    const char* archC = env->GetStringUTFChars(archivePathJ, nullptr);
+    const char* destC = env->GetStringUTFChars(destDirJ, nullptr);
+    std::string archivePath(archC ? archC : "");
+    std::string destDir(destC ? destC : "");
+    env->ReleaseStringUTFChars(archivePathJ, archC);
+    env->ReleaseStringUTFChars(destDirJ, destC);
+
+    jclass strCls = env->FindClass("java/lang/String");
+    jclass mainCls = env->GetObjectClass(thiz);
+    jmethodID decodeMethod = env->GetStaticMethodID(mainCls, "decodeArchivePath", "([B)Ljava/lang/String;");
+
+    std::vector<std::string> extractedFiles;
+    struct archive* a = archive_read_new();
+    archive_read_support_filter_all(a);
+    archive_read_support_format_zip(a);
+    archive_read_support_format_7zip(a);
+    archive_read_support_format_rar(a);
+    archive_read_support_format_rar5(a);
+
+    if (archive_read_open_filename(a, archivePath.c_str(), 16384) == ARCHIVE_OK) {
+        struct archive_entry* entry = nullptr;
+        while (archive_read_next_header(a, &entry) == ARCHIVE_OK) {
+            if (archive_entry_filetype(entry) != AE_IFREG) {
+                archive_read_data_skip(a);
+                continue;
+            }
+            const std::string decoded = decodeEntryPath(env, mainCls, decodeMethod, entry);
+            const std::string rel = sanitizeRelativePath(decoded);
+            if (rel.empty() || !isSupportedRomExt(rel)) {
+                archive_read_data_skip(a);
+                continue;
+            }
+
+            const std::string outPath = destDir + "/" + rel;
+            const size_t lastSlash = outPath.find_last_of('/');
+            if (lastSlash != std::string::npos) {
+                mkdirRecursive(outPath.substr(0, lastSlash));
+            }
+
+            FILE* out = std::fopen(outPath.c_str(), "wb");
+            if (!out) {
+                LOGE("Failed to open extracted output: %s", outPath.c_str());
+                archive_read_data_skip(a);
+                continue;
+            }
+
+            const void* buff = nullptr;
+            size_t size = 0;
+            la_int64_t offset = 0;
+            bool writeOk = true;
+            int r = ARCHIVE_OK;
+            while ((r = archive_read_data_block(a, &buff, &size, &offset)) == ARCHIVE_OK) {
+                if (size > 0 && std::fwrite(buff, 1, size, out) != size) {
+                    writeOk = false;
+                    break;
+                }
+            }
+            std::fclose(out);
+
+            if (writeOk && r == ARCHIVE_EOF) {
+                extractedFiles.push_back(outPath);
+                LOGI("Extracted ROM: %s", outPath.c_str());
+            } else {
+                LOGE("Archive read error for %s: %s", rel.c_str(), archive_error_string(a));
+            }
+        }
+    } else {
+        LOGE("Failed to open archive %s: %s", archivePath.c_str(), archive_error_string(a));
+    }
+
+    archive_read_free(a);
+
+    jobjectArray res = env->NewObjectArray(static_cast<jsize>(extractedFiles.size()), strCls, nullptr);
+    for (jsize i = 0; i < static_cast<jsize>(extractedFiles.size()); ++i) {
+        jstring s = env->NewStringUTF(extractedFiles[static_cast<size_t>(i)].c_str());
+        env->SetObjectArrayElement(res, i, s);
+        env->DeleteLocalRef(s);
+    }
+    return res;
 }

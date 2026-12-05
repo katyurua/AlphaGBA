@@ -4,7 +4,7 @@
   "libraryTitle": "Game Library",
   "importRom": "Import ROM",
   "noGamesTitle": "No Games Yet",
-  "noGamesSubtitle": "Tap + to import .gba, .gbc, .gb, or .zip ROM files.",
+  "noGamesSubtitle": "Tap + to import .gba, .gbc, .gb, .zip, .7z, or .rar ROM files.",
   "filterAll": "All",
   "filterGba": "GBA",
   "filterGbc": "GBC",

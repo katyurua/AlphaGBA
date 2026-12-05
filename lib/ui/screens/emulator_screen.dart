@@ -408,6 +408,8 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                               tooltip: l10n.setAsCover,
                               onPressed: () async {
                                 await LibraryService().setManualCover(widget.rom, thumb.path);
+                                final manualDest = File(p.join(widget.rom.saveDir, 'covers', '${widget.rom.id}.cover.bmp'));
+                                await FileImage(manualDest).evict();
                                 if (!ctx.mounted) return;
                                 Navigator.pop(ctx);
                                 if (mounted) {
