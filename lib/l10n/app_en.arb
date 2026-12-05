@@ -94,5 +94,14 @@
       }
     }
   },
-  "autoSaved": "Auto-saved battery RAM"
+  "romImportFailed": "Failed to import ROM file.",
+  "autoSaved": "Auto-saved battery RAM",
+  "debugLogs": "Debug Logs",
+  "debugLogsEmpty": "No logs yet. Run a game, then come back to check.",
+  "debugLogsRefresh": "Refresh",
+  "debugLogsCopy": "Copy logs",
+  "debugLogsClear": "Clear logs",
+  "debugLogsClearConfirm": "Clear all debug logs?",
+  "debugLogsCopied": "Logs copied to clipboard.",
+  "debugLogsCleared": "Logs cleared."
 }

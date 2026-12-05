@@ -11,6 +11,7 @@ import '../../core/emulator/emulator_engine.dart';
 import '../../core/emulator/emulator_input.dart';
 import '../../core/emulator/emulator_renderer.dart';
 import '../../core/emulator/emulator_save_manager.dart';
+import '../../core/services/debug_log_service.dart';
 import 'native_bridge.dart';
 
 class AndroidTextureRenderer implements EmulatorRenderer {
@@ -32,18 +33,29 @@ class AndroidTextureRenderer implements EmulatorRenderer {
 
   @override
   Future<int> createTexture({required int width, required int height}) async {
+    final log = DebugLogService.instance;
+    log.info('Creating texture ${width}x$height', source: 'Renderer');
     _videoWidth.value = width;
     _videoHeight.value = height;
-    final id = await NativeBridge.methodChannel.invokeMethod<int>(
-      'createTexture',
-      {'width': width, 'height': height},
-    );
-    _textureId.value = id;
-    return id!;
+    try {
+      final id = await NativeBridge.methodChannel.invokeMethod<int>(
+        'createTexture',
+        {'width': width, 'height': height},
+      );
+      _textureId.value = id;
+      log.info('Texture created: id=$id (${width}x$height)',
+          source: 'Renderer');
+      return id!;
+    } catch (e) {
+      log.error('createTexture failed: $e', source: 'Renderer');
+      rethrow;
+    }
   }
 
   @override
   Future<void> resizeTexture({required int width, required int height}) async {
+    DebugLogService.instance
+        .debug('Resizing texture to ${width}x$height', source: 'Renderer');
     _videoWidth.value = width;
     _videoHeight.value = height;
     await NativeBridge.methodChannel.invokeMethod<void>(
@@ -54,6 +66,7 @@ class AndroidTextureRenderer implements EmulatorRenderer {
 
   @override
   Future<void> dispose() async {
+    DebugLogService.instance.debug('Disposing texture', source: 'Renderer');
     if (_textureId.value != null) {
       await NativeBridge.methodChannel.invokeMethod<void>('disposeTexture');
       _textureId.value = null;
@@ -103,54 +116,86 @@ class AndroidMgbaController implements EmulatorController {
 
   @override
   Future<void> initialize() async {
-    _bridge.initFfi();
-    await NativeBridge.methodChannel.invokeMethod<void>('initialize');
-    _setStatus(EmulatorStatus.idle);
+    DebugLogService.instance
+        .info('Initializing native emulator', source: 'Emulator');
+    try {
+      _bridge.initFfi();
+      await NativeBridge.methodChannel.invokeMethod<void>('initialize');
+      _setStatus(EmulatorStatus.idle);
+      DebugLogService.instance
+          .info('Native emulator initialized', source: 'Emulator');
+    } catch (e, stack) {
+      DebugLogService.instance
+          .error('initialize failed: $e\n$stack', source: 'Emulator');
+      _setStatus(EmulatorStatus.error);
+      rethrow;
+    }
   }
 
   @override
-  Future<bool> loadRom({required String romPath, required String saveDir}) async {
-    final result = await NativeBridge.methodChannel.invokeMapMethod<String, dynamic>(
-      'loadRom',
-      {'romPath': romPath, 'saveDir': saveDir},
-    );
-    final ok = result?['ok'] as bool? ?? false;
-    if (ok) {
-      final width = (result?['width'] as num?)?.toInt() ?? 240;
-      final height = (result?['height'] as num?)?.toInt() ?? 160;
-      if (_renderer.textureId.value == null) {
-        await _renderer.createTexture(width: width, height: height);
+  Future<bool> loadRom(
+      {required String romPath, required String saveDir}) async {
+    final log = DebugLogService.instance;
+    log.info('Loading ROM: $romPath', source: 'Emulator');
+    log.debug('Save directory: $saveDir', source: 'Emulator');
+    try {
+      final result =
+          await NativeBridge.methodChannel.invokeMapMethod<String, dynamic>(
+        'loadRom',
+        {'romPath': romPath, 'saveDir': saveDir},
+      );
+      final ok = result?['ok'] as bool? ?? false;
+      if (ok) {
+        final width = (result?['width'] as num?)?.toInt() ?? 240;
+        final height = (result?['height'] as num?)?.toInt() ?? 160;
+        log.info('Native ROM load OK: ${width}x$height', source: 'Emulator');
+        if (_renderer.textureId.value == null) {
+          await _renderer.createTexture(width: width, height: height);
+        } else {
+          await _renderer.resizeTexture(width: width, height: height);
+        }
+        await NativeBridge.methodChannel.invokeMethod<void>('startLoop');
+        _setStatus(EmulatorStatus.running);
+        log.info(
+          'Emulation loop started (texture=${_renderer.textureId.value})',
+          source: 'Emulator',
+        );
       } else {
-        await _renderer.resizeTexture(width: width, height: height);
+        log.error('Native ROM load failed: $romPath', source: 'Emulator');
+        _setStatus(EmulatorStatus.error);
       }
-      await NativeBridge.methodChannel.invokeMethod<void>('startLoop');
-      _setStatus(EmulatorStatus.running);
-    } else {
+      return ok;
+    } catch (e, stack) {
+      log.error('loadRom threw: $e\n$stack', source: 'Emulator');
       _setStatus(EmulatorStatus.error);
+      rethrow;
     }
-    return ok;
   }
 
   @override
   Future<void> resume() async {
+    DebugLogService.instance.debug('Resume', source: 'Emulator');
     await NativeBridge.methodChannel.invokeMethod<void>('resume');
     _setStatus(EmulatorStatus.running);
   }
 
   @override
   Future<void> pause() async {
+    DebugLogService.instance.debug('Pause', source: 'Emulator');
     await NativeBridge.methodChannel.invokeMethod<void>('pause');
     _setStatus(EmulatorStatus.paused);
   }
 
   @override
   Future<void> reset() async {
+    DebugLogService.instance.info('Reset', source: 'Emulator');
     await NativeBridge.methodChannel.invokeMethod<void>('reset');
     _setStatus(EmulatorStatus.running);
   }
 
   @override
   Future<void> unload() async {
+    DebugLogService.instance.info('Unload', source: 'Emulator');
     await NativeBridge.methodChannel.invokeMethod<void>('unload');
     _setStatus(EmulatorStatus.idle);
   }
@@ -285,6 +330,12 @@ class AndroidCheatManager implements EmulatorCheatManager {
 
 EmulatorEngine createAndroidEmulatorEngine() {
   final bridge = NativeBridge();
+  DebugLogService.instance.registerNativeHooks(
+    provider: bridge.fetchLogs,
+    clearer: bridge.clearLogs,
+  );
+  DebugLogService.instance
+      .info('Android emulator engine created', source: 'Engine');
   final renderer = AndroidTextureRenderer(bridge);
   final controller = AndroidMgbaController(bridge, renderer);
   final input = FfiEmulatorInput(bridge);

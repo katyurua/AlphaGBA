@@ -94,5 +94,14 @@
       }
     }
   },
-  "autoSaved": "已自动保存卡带存档"
+  "romImportFailed": "ROM 文件导入失败。",
+  "autoSaved": "已自动保存卡带存档",
+  "debugLogs": "调试日志",
+  "debugLogsEmpty": "暂无日志。运行游戏后再回来查看。",
+  "debugLogsRefresh": "刷新",
+  "debugLogsCopy": "复制日志",
+  "debugLogsClear": "清空日志",
+  "debugLogsClearConfirm": "确定清空所有调试日志吗？",
+  "debugLogsCopied": "日志已复制到剪贴板。",
+  "debugLogsCleared": "日志已清空。"
 }

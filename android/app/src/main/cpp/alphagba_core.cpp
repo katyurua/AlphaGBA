@@ -7,7 +7,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -25,8 +29,71 @@ extern "C" {
 #include "audio_ring_buffer.h"
 
 #define LOG_TAG "AlphaGBA-Native"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+constexpr size_t kMaxLogLines = 800;
+std::mutex g_logMutex;
+std::deque<std::string> g_logLines;
+
+// 同时写入 logcat 与内存环形缓冲区，应用内“调试日志”页面可直接读取。
+void logMessage(int priority, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    char body[768];
+    vsnprintf(body, sizeof(body), fmt, args);
+    va_end(args);
+
+    __android_log_write(priority, LOG_TAG, body);
+
+    char level = 'I';
+    switch (priority) {
+        case ANDROID_LOG_DEBUG:
+            level = 'D';
+            break;
+        case ANDROID_LOG_WARN:
+            level = 'W';
+            break;
+        case ANDROID_LOG_ERROR:
+            level = 'E';
+            break;
+        default:
+            break;
+    }
+
+    const auto now = std::chrono::system_clock::now();
+    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now.time_since_epoch()) %
+                        1000;
+    const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
+    std::tm local{};
+    localtime_r(&seconds, &local);
+    char stamp[16];
+    std::strftime(stamp, sizeof(stamp), "%H:%M:%S", &local);
+
+    char line[832];
+    std::snprintf(
+        line,
+        sizeof(line),
+        "%s.%03d %c %s",
+        stamp,
+        static_cast<int>(millis.count()),
+        level,
+        body);
+
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    g_logLines.emplace_back(line);
+    if (g_logLines.size() > kMaxLogLines) {
+        g_logLines.pop_front();
+    }
+}
+
+} // namespace
+
+#define LOGD(...) logMessage(ANDROID_LOG_DEBUG, __VA_ARGS__)
+#define LOGI(...) logMessage(ANDROID_LOG_INFO, __VA_ARGS__)
+#define LOGW(...) logMessage(ANDROID_LOG_WARN, __VA_ARGS__)
+#define LOGE(...) logMessage(ANDROID_LOG_ERROR, __VA_ARGS__)
 
 namespace {
 
@@ -123,6 +190,7 @@ void stopAudioEngine() {
         AAudioStream_requestStop(g_rt.audioStream);
         AAudioStream_close(g_rt.audioStream);
         g_rt.audioStream = nullptr;
+        LOGI("AAudio stream stopped");
     }
     g_rt.audioRing.clear();
 }
@@ -161,9 +229,16 @@ void pumpAudioSamples(struct mCore* core, int speedStepCount) {
 void emulationLoop() {
     using clock = std::chrono::steady_clock;
     auto lastStatTime = clock::now();
+    auto lastLoopLogTime = clock::now();
     int emulatedFramesInWindow = 0;
+    uint64_t totalFrames = 0;
+    uint64_t postedFrames = 0;
+    uint64_t lockFailures = 0;
+    bool loggedFirstPost = false;
+    bool loggedMissingWindow = false;
     auto nextFrameTime = clock::now();
 
+    LOGI("Emulation thread started");
     while (g_rt.running.load(std::memory_order_acquire)) {
         if (g_rt.paused.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
@@ -193,6 +268,7 @@ void emulationLoop() {
                     g_rt.core->runFrame(g_rt.core);
                     pumpAudioSamples(g_rt.core, steps);
                     ++emulatedFramesInWindow;
+                    ++totalFrames;
                 }
             }
 
@@ -202,7 +278,8 @@ void emulationLoop() {
                 std::lock_guard<std::mutex> wlock(g_rt.windowMutex);
                 if (g_rt.window) {
                     ANativeWindow_Buffer buf{};
-                    if (ANativeWindow_lock(g_rt.window, &buf, nullptr) == 0) {
+                    const int lockResult = ANativeWindow_lock(g_rt.window, &buf, nullptr);
+                    if (lockResult == 0) {
                         g_rt.core->setVideoBuffer(
                             g_rt.core,
                             static_cast<color_t*>(buf.bits),
@@ -210,7 +287,28 @@ void emulationLoop() {
                         g_rt.core->runFrame(g_rt.core);
                         ANativeWindow_unlockAndPost(g_rt.window);
                         posted = true;
+                        ++postedFrames;
+                        if (!loggedFirstPost) {
+                            LOGI(
+                                "First frame posted: %ux%u stride=%d format=%d",
+                                g_rt.videoWidth,
+                                g_rt.videoHeight,
+                                buf.stride,
+                                buf.format);
+                            loggedFirstPost = true;
+                        }
+                    } else {
+                        ++lockFailures;
+                        if (lockFailures == 1 || lockFailures % 300 == 0) {
+                            LOGW(
+                                "ANativeWindow_lock failed: result=%d failures=%llu",
+                                lockResult,
+                                static_cast<unsigned long long>(lockFailures));
+                        }
                     }
+                } else if (!loggedMissingWindow) {
+                    LOGW("No ANativeWindow attached; rendering frames to scratch buffer");
+                    loggedMissingWindow = true;
                 }
             }
             if (!posted) {
@@ -222,6 +320,7 @@ void emulationLoop() {
             }
             pumpAudioSamples(g_rt.core, steps);
             ++emulatedFramesInWindow;
+            ++totalFrames;
         }
 
         // 统计实时 FPS 与倍率
@@ -234,6 +333,16 @@ void emulationLoop() {
             emulatedFramesInWindow = 0;
             lastStatTime = now;
         }
+        if (now - lastLoopLogTime >= std::chrono::seconds(5)) {
+            LOGD(
+                "Loop alive: fps=%.1f speed=%.2fx frames=%llu posted=%llu lockFailures=%llu",
+                g_rt.measuredFps.load(std::memory_order_relaxed),
+                g_rt.measuredSpeed.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(totalFrames),
+                static_cast<unsigned long long>(postedFrames),
+                static_cast<unsigned long long>(lockFailures));
+            lastLoopLogTime = now;
+        }
 
         // 1x 正常速度下精准节拍同步；>=10x 极限模式下不休眠以释放全部 CPU 算力
         if (steps < 10) {
@@ -245,6 +354,11 @@ void emulationLoop() {
             }
         }
     }
+    LOGI(
+        "Emulation thread stopped: frames=%llu posted=%llu lockFailures=%llu",
+        static_cast<unsigned long long>(totalFrames),
+        static_cast<unsigned long long>(postedFrames),
+        static_cast<unsigned long long>(lockFailures));
 }
 
 void stopLoopInternal() {
@@ -263,6 +377,7 @@ extern "C" __attribute__((visibility("default"))) void alphagba_set_keys(uint16_
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeInit(JNIEnv* /*env*/, jobject /*thiz*/) {
+    LOGI("nativeInit: audio engine start requested");
     startAudioEngine();
 }
 
@@ -275,18 +390,29 @@ Java_com_alphagba_emu_MainActivity_nativeSetSurface(
     jint height) {
     std::lock_guard<std::mutex> lock(g_rt.windowMutex);
     if (g_rt.window) {
+        LOGI("Detaching ANativeWindow surface");
         ANativeWindow_release(g_rt.window);
         g_rt.window = nullptr;
     }
     if (surface != nullptr) {
         g_rt.window = ANativeWindow_fromSurface(env, surface);
         if (g_rt.window && width > 0 && height > 0) {
-            ANativeWindow_setBuffersGeometry(
+            const int geometryResult = ANativeWindow_setBuffersGeometry(
                 g_rt.window,
                 width,
                 height,
                 WINDOW_FORMAT_RGBX_8888);
+            LOGI(
+                "Surface attached: %dx%d, geometry result=%d",
+                width,
+                height,
+                geometryResult);
+        } else {
+            LOGE("ANativeWindow_fromSurface failed (surface=%p, %dx%d)",
+                 g_rt.window, width, height);
         }
+    } else {
+        LOGI("Surface detached");
     }
 }
 
@@ -305,16 +431,21 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
     env->ReleaseStringUTFChars(romPathJ, romPathC);
     env->ReleaseStringUTFChars(saveDirJ, saveDirC);
 
+    LOGI("Loading ROM: %s", romPath.c_str());
+    LOGI("Save directory: %s", saveDir.c_str());
+
     int outArr[3] = {0, 240, 160};
     {
         std::lock_guard<std::mutex> lock(g_rt.coreMutex);
         if (g_rt.core) {
+            LOGI("Deinitializing previous core");
             g_rt.core->deinit(g_rt.core);
             g_rt.core = nullptr;
         }
 
         struct mCore* core = mCoreFind(romPath.c_str());
         if (core) {
+            LOGI("Core found: platform=%d", static_cast<int>(core->platform(core)));
             core->init(core);
             mCoreInitConfig(core, nullptr);
             mCoreConfigSetDefaultValue(&core->config, "savegamePath", saveDir.c_str());
@@ -322,23 +453,50 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
             mCoreLoadConfig(core);
 
             if (mCoreLoadFile(core, romPath.c_str())) {
-                mCoreAutoloadSave(core);
-                mCoreAutoloadCheats(core);
+                LOGI("ROM file loaded: %zu bytes", core->romSize(core));
+
+                const bool saveLoaded = mCoreAutoloadSave(core);
+                const bool cheatsLoaded = mCoreAutoloadCheats(core);
+                LOGI(
+                    "Autoload complete: batterySave=%d cheats=%d",
+                    saveLoaded ? 1 : 0,
+                    cheatsLoaded ? 1 : 0);
+
                 core->setAudioBufferSize(core, 2048);
                 core->desiredVideoDimensions(core, &g_rt.videoWidth, &g_rt.videoHeight);
+
+                // 关键：mGBA 仅在 reset() 时、且已设置输出缓冲区的情况下才会挂载
+                // 软件视频渲染器；否则会继续使用 dummy renderer，模拟正常运行但
+                // 永远不出画面（黑屏）。因此必须在 reset() 之前挂上缓冲区。
+                const size_t pixelCount =
+                    static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight;
+                if (g_rt.scratchBuffer.size() < pixelCount) {
+                    g_rt.scratchBuffer.resize(pixelCount);
+                }
+                core->setVideoBuffer(
+                    core,
+                    g_rt.scratchBuffer.data(),
+                    g_rt.videoWidth);
+                LOGI(
+                    "Video buffer attached before reset: %ux%u",
+                    g_rt.videoWidth,
+                    g_rt.videoHeight);
+
                 core->reset(core);
+                LOGI("Core reset complete");
 
                 unsigned freq = core->frequency(core);
                 blip_t* left = core->getAudioChannel(core, 0);
                 blip_t* right = core->getAudioChannel(core, 1);
                 if (left) blip_set_rates(left, freq, kAudioSampleRate);
                 if (right) blip_set_rates(right, freq, kAudioSampleRate);
+                LOGI("Audio channels ready: core=%u Hz output=%d Hz", freq, kAudioSampleRate);
 
                 g_rt.core = core;
                 outArr[0] = 1;
                 outArr[1] = static_cast<int>(g_rt.videoWidth);
                 outArr[2] = static_cast<int>(g_rt.videoHeight);
-                LOGI("ROM loaded: %s (%ux%u)", romPath.c_str(), g_rt.videoWidth, g_rt.videoHeight);
+                LOGI("ROM ready: %s (%ux%u)", romPath.c_str(), g_rt.videoWidth, g_rt.videoHeight);
             } else {
                 core->deinit(core);
                 LOGE("mCoreLoadFile failed: %s", romPath.c_str());
@@ -355,6 +513,7 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeStartLoop(JNIEnv* /*env*/, jobject /*thiz*/) {
+    LOGI("nativeStartLoop requested");
     stopLoopInternal();
     startAudioEngine();
     g_rt.paused.store(false, std::memory_order_release);
@@ -364,35 +523,49 @@ Java_com_alphagba_emu_MainActivity_nativeStartLoop(JNIEnv* /*env*/, jobject /*th
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativePause(JNIEnv* /*env*/, jobject /*thiz*/) {
+    LOGI("nativePause");
     g_rt.paused.store(true, std::memory_order_release);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeResume(JNIEnv* /*env*/, jobject /*thiz*/) {
+    LOGI("nativeResume");
     g_rt.paused.store(false, std::memory_order_release);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeReset(JNIEnv* /*env*/, jobject /*thiz*/) {
+    LOGI("nativeReset");
     std::lock_guard<std::mutex> lock(g_rt.coreMutex);
     if (g_rt.core) {
+        // 避免 reset 时 renderer 向已提交回 Surface 的旧缓冲区写入
+        const size_t pixelCount =
+            static_cast<size_t>(g_rt.videoWidth) * g_rt.videoHeight;
+        if (g_rt.scratchBuffer.size() < pixelCount) {
+            g_rt.scratchBuffer.resize(pixelCount);
+        }
+        g_rt.core->setVideoBuffer(g_rt.core, g_rt.scratchBuffer.data(), g_rt.videoWidth);
         g_rt.core->reset(g_rt.core);
+        LOGI("Core reset complete");
     }
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeUnload(JNIEnv* /*env*/, jobject /*thiz*/) {
+    LOGI("nativeUnload");
     stopLoopInternal();
     stopAudioEngine();
     std::lock_guard<std::mutex> lock(g_rt.coreMutex);
     if (g_rt.core) {
         g_rt.core->deinit(g_rt.core);
         g_rt.core = nullptr;
+        LOGI("Core deinitialized");
     }
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSetSpeed(JNIEnv* /*env*/, jobject /*thiz*/, jdouble speed) {
+    LOGI("Speed multiplier: %.2fx", speed);
     g_rt.speedMultiplier.store(speed, std::memory_order_relaxed);
 }
 
@@ -404,15 +577,25 @@ Java_com_alphagba_emu_MainActivity_nativeSetKeys(JNIEnv* /*env*/, jobject /*thiz
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSaveState(JNIEnv* /*env*/, jobject /*thiz*/, jint slot) {
     std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-    if (!g_rt.core) return JNI_FALSE;
-    return mCoreSaveState(g_rt.core, slot, SAVESTATE_ALL) ? JNI_TRUE : JNI_FALSE;
+    if (!g_rt.core) {
+        LOGW("saveState(%d) ignored: no core loaded", slot);
+        return JNI_FALSE;
+    }
+    const bool ok = mCoreSaveState(g_rt.core, slot, SAVESTATE_ALL);
+    LOGI("saveState(%d): %s", slot, ok ? "ok" : "failed");
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_alphagba_emu_MainActivity_nativeLoadState(JNIEnv* /*env*/, jobject /*thiz*/, jint slot) {
     std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-    if (!g_rt.core) return JNI_FALSE;
-    return mCoreLoadState(g_rt.core, slot, SAVESTATE_ALL) ? JNI_TRUE : JNI_FALSE;
+    if (!g_rt.core) {
+        LOGW("loadState(%d) ignored: no core loaded", slot);
+        return JNI_FALSE;
+    }
+    const bool ok = mCoreLoadState(g_rt.core, slot, SAVESTATE_ALL);
+    LOGI("loadState(%d): %s", slot, ok ? "ok" : "failed");
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -425,11 +608,13 @@ Java_com_alphagba_emu_MainActivity_nativeFlushBatterySave(JNIEnv* /*env*/, jobje
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSetMuted(JNIEnv* /*env*/, jobject /*thiz*/, jboolean muted) {
+    LOGI("Audio muted: %d", muted == JNI_TRUE ? 1 : 0);
     g_rt.audioMuted.store(muted == JNI_TRUE, std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSetVolume(JNIEnv* /*env*/, jobject /*thiz*/, jdouble volume) {
+    LOGI("Audio volume: %.2f", volume);
     g_rt.audioVolume.store(static_cast<float>(volume), std::memory_order_relaxed);
 }
 
@@ -440,6 +625,7 @@ Java_com_alphagba_emu_MainActivity_nativeClearCheats(JNIEnv* /*env*/, jobject /*
     struct mCheatDevice* device = g_rt.core->cheatDevice(g_rt.core);
     if (device) {
         mCheatSetsClear(&device->cheats);
+        LOGI("Cheats cleared");
     }
 }
 
@@ -457,14 +643,23 @@ Java_com_alphagba_emu_MainActivity_nativeAddCheat(
     env->ReleaseStringUTFChars(codeJ, codeC);
 
     std::lock_guard<std::mutex> lock(g_rt.coreMutex);
-    if (!g_rt.core || code.empty()) return;
+    if (!g_rt.core || code.empty()) {
+        LOGW("addCheat ignored: core=%p codeEmpty=%d", g_rt.core, code.empty() ? 1 : 0);
+        return;
+    }
     struct mCheatDevice* device = g_rt.core->cheatDevice(g_rt.core);
-    if (!device) return;
+    if (!device) {
+        LOGW("addCheat ignored: no cheat device");
+        return;
+    }
     struct mCheatSet* set = device->createSet(device, name.c_str());
     if (set) {
         mCheatAddLine(set, code.c_str(), 0);
         set->enabled = true;
         mCheatAddSet(device, set);
+        LOGI("Cheat added: %s", name.c_str());
+    } else {
+        LOGE("Failed to create cheat set: %s", name.c_str());
     }
 }
 
@@ -479,4 +674,24 @@ Java_com_alphagba_emu_MainActivity_nativeGetMetrics(JNIEnv* env, jobject /*thiz*
     jdoubleArray arr = env->NewDoubleArray(4);
     env->SetDoubleArrayRegion(arr, 0, 4, metrics);
     return arr;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_alphagba_emu_MainActivity_nativeGetLogs(JNIEnv* env, jobject /*thiz*/) {
+    std::string joined;
+    {
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        joined.reserve(g_logLines.size() * 96);
+        for (const auto& line : g_logLines) {
+            joined += line;
+            joined += '\n';
+        }
+    }
+    return env->NewStringUTF(joined.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_alphagba_emu_MainActivity_nativeClearLogs(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    g_logLines.clear();
 }

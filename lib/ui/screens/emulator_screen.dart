@@ -12,6 +12,7 @@ import '../../core/emulator/emulator_input.dart';
 import '../../core/models/emulator_settings.dart';
 import '../../core/models/rom_entry.dart';
 import '../../core/services/cheat_storage_service.dart';
+import '../../core/services/debug_log_service.dart';
 import '../../core/services/settings_service.dart';
 import '../theme/controller_skins.dart';
 import '../widgets/virtual_controller.dart';
@@ -55,28 +56,50 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   }
 
   Future<void> _startEmulator() async {
-    final settings = widget.settingsService.notifier.value;
-    await widget.engine.controller.initialize();
-    await widget.engine.audio.setMuted(settings.audioMuted);
-    await widget.engine.audio.setVolume(settings.audioVolume);
-    await widget.engine.controller.setSpeedMultiplier(1.0);
+    try {
+      final settings = widget.settingsService.notifier.value;
+      DebugLogService.instance.info(
+        'Starting ROM: ${widget.rom.title} (${widget.rom.romPath})',
+        source: 'EmulatorScreen',
+      );
+      await widget.engine.controller.initialize();
+      await widget.engine.audio.setMuted(settings.audioMuted);
+      await widget.engine.audio.setVolume(settings.audioVolume);
+      await widget.engine.controller.setSpeedMultiplier(1.0);
 
-    final ok = await widget.engine.controller.loadRom(
-      romPath: widget.rom.romPath,
-      saveDir: widget.rom.saveDir,
-    );
-    if (!ok && mounted) {
+      final ok = await widget.engine.controller.loadRom(
+        romPath: widget.rom.romPath,
+        saveDir: widget.rom.saveDir,
+      );
+      if (!ok) {
+        if (!mounted) return;
+        final l10n = AppLocalizations.of(context)!;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(l10n.romLoadFailed)),
+        );
+        Navigator.of(context).pop();
+        return;
+      }
+
+      _cheats = await widget.cheatStorageService.loadCheats(widget.rom.id);
+      if (_cheats.isNotEmpty) {
+        await widget.engine.cheatManager.applyCheats(_cheats);
+      }
+      DebugLogService.instance.info(
+        'Emulator screen ready for ${widget.rom.title}',
+        source: 'EmulatorScreen',
+      );
+    } catch (e, stack) {
+      DebugLogService.instance.error(
+        'Failed to start emulator: $e\n$stack',
+        source: 'EmulatorScreen',
+      );
+      if (!mounted) return;
       final l10n = AppLocalizations.of(context)!;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(l10n.romLoadFailed)),
       );
       Navigator.of(context).pop();
-      return;
-    }
-
-    _cheats = await widget.cheatStorageService.loadCheats(widget.rom.id);
-    if (_cheats.isNotEmpty) {
-      await widget.engine.cheatManager.applyCheats(_cheats);
     }
   }
 
@@ -123,7 +146,8 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.keyA) {
       return GbaButton.left;
     }
-    if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.keyD) {
+    if (key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.keyD) {
       return GbaButton.right;
     }
     if (key == LogicalKeyboardKey.keyZ ||
@@ -199,8 +223,8 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                 children: [
                   TextButton(
                     onPressed: () async {
-                      final ok = await widget.engine.saveManager
-                          .saveState(info.slot);
+                      final ok =
+                          await widget.engine.saveManager.saveState(info.slot);
                       if (!ctx.mounted) return;
                       Navigator.pop(ctx);
                       if (ok && mounted) {

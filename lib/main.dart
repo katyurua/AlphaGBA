@@ -1,9 +1,12 @@
+import 'dart:ui' show PlatformDispatcher;
+
 import 'package:flutter/material.dart';
 import 'l10n/app_localizations.dart';
 
 import 'core/emulator/emulator_engine.dart';
 import 'core/models/emulator_settings.dart';
 import 'core/services/cheat_storage_service.dart';
+import 'core/services/debug_log_service.dart';
 import 'core/services/library_service.dart';
 import 'core/services/settings_service.dart';
 import 'platform/android/android_emulator_factory.dart';
@@ -11,8 +14,24 @@ import 'ui/screens/library_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  final debugLog = DebugLogService.instance;
+  FlutterError.onError = (details) {
+    debugLog.error(
+      '${details.exceptionAsString()}\n${details.stack ?? ''}',
+      source: 'FlutterError',
+    );
+    FlutterError.presentError(details);
+  };
+  PlatformDispatcher.instance.onError = (error, stack) {
+    debugLog.error('$error\n$stack', source: 'Platform');
+    return true;
+  };
+  debugLog.info('AlphaGBA starting', source: 'App');
+
   final settingsService = SettingsService();
   await settingsService.load();
+  debugLog.info('Settings loaded', source: 'App');
 
   final libraryService = LibraryService();
   final cheatStorageService = CheatStorageService();
@@ -48,9 +67,8 @@ class AlphaGbaApp extends StatelessWidget {
         return MaterialApp(
           onGenerateTitle: (ctx) => AppLocalizations.of(ctx)!.appTitle,
           debugShowCheckedModeBanner: false,
-          locale: settings.localeCode != null
-              ? Locale(settings.localeCode!)
-              : null,
+          locale:
+              settings.localeCode != null ? Locale(settings.localeCode!) : null,
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           theme: ThemeData(

@@ -5,6 +5,7 @@ import '../../core/emulator/emulator_engine.dart';
 import '../../core/models/emulator_settings.dart';
 import '../../core/services/settings_service.dart';
 import '../theme/controller_skins.dart';
+import 'debug_logs_screen.dart';
 
 class SettingsScreen extends StatelessWidget {
   final SettingsService settingsService;
@@ -86,11 +87,12 @@ class SettingsScreen extends StatelessWidget {
                     final pal = getSkinPalette(skin);
                     final selected = settings.skin == skin;
                     return ChoiceChip(
-                      avatar: CircleAvatar(backgroundColor: pal.shellBackground),
+                      avatar:
+                          CircleAvatar(backgroundColor: pal.shellBackground),
                       label: Text(_skinLabel(l10n, skin)),
                       selected: selected,
-                      onSelected: (_) => settingsService
-                          .update(settings.copyWith(skin: skin)),
+                      onSelected: (_) =>
+                          settingsService.update(settings.copyWith(skin: skin)),
                     );
                   }).toList(),
                 ),
@@ -159,6 +161,17 @@ class SettingsScreen extends StatelessWidget {
                 value: settings.crispPixelFilter,
                 onChanged: (v) => settingsService
                     .update(settings.copyWith(crispPixelFilter: v)),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.bug_report_rounded),
+                title: Text(l10n.debugLogs),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const DebugLogsScreen(),
+                  ),
+                ),
               ),
             ],
           );

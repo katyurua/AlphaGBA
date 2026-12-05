@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/rom_entry.dart';
+import 'debug_log_service.dart';
 
 class LibraryService {
   static const _prefsKey = 'alphagba_rom_library_v1';
@@ -48,12 +49,24 @@ class LibraryService {
   }
 
   Future<List<RomEntry>> importFromPicker() async {
+    final log = DebugLogService.instance;
+    log.info('Opening ROM file picker', source: 'Library');
     final result = await FilePicker.platform.pickFiles(
       allowMultiple: true,
       type: FileType.custom,
       allowedExtensions: ['gba', 'gbc', 'gb', 'zip'],
+      // Android 的 SAF 选择器可能不返回真实文件路径（unknown_path），
+      // 因此要求 file_picker 直接返回文件字节作为兜底。
+      withData: true,
     );
-    if (result == null || result.files.isEmpty) return [];
+    if (result == null || result.files.isEmpty) {
+      log.info('ROM picker cancelled or returned no files', source: 'Library');
+      return [];
+    }
+    log.info(
+      'Picker returned ${result.files.length} file(s)',
+      source: 'Library',
+    );
 
     final romsDir = await _ensureDir('roms');
     final savesDir = await _ensureDir('saves');
@@ -62,43 +75,78 @@ class LibraryService {
     final imported = <RomEntry>[];
 
     for (final file in result.files) {
-      final srcPath = file.path;
-      if (srcPath == null) continue;
-      final ext = p.extension(srcPath).toLowerCase();
+      final ext = p.extension(file.name).toLowerCase();
+      if (ext != '.zip' && !_supportedExts.contains(ext)) {
+        log.warn('Skipping unsupported file: ${file.name}', source: 'Library');
+        continue;
+      }
 
-      if (ext == '.zip') {
-        final bytes = await File(srcPath).readAsBytes();
-        final archive = ZipDecoder().decodeBytes(bytes);
-        for (final entry in archive) {
-          if (!entry.isFile) continue;
-          final innerExt = p.extension(entry.name).toLowerCase();
-          if (!_supportedExts.contains(innerExt)) continue;
-          final baseName = p.basename(entry.name);
+      List<int>? bytes = file.bytes;
+      if (bytes == null && file.path != null) {
+        try {
+          bytes = await File(file.path!).readAsBytes();
+        } catch (e) {
+          log.warn(
+            'Failed to read ${file.path}: $e',
+            source: 'Library',
+          );
+        }
+      }
+      if (bytes == null) {
+        log.warn(
+          'Skipping ${file.name}: no path or bytes available',
+          source: 'Library',
+        );
+        continue;
+      }
+      log.debug(
+        'Processing ${file.name} (${bytes.length} bytes)',
+        source: 'Library',
+      );
+
+      try {
+        if (ext == '.zip') {
+          final archive = ZipDecoder().decodeBytes(bytes);
+          for (final entry in archive) {
+            if (!entry.isFile) continue;
+            final innerExt = p.extension(entry.name).toLowerCase();
+            if (!_supportedExts.contains(innerExt)) continue;
+            final baseName = p.basename(entry.name);
+            final destPath = p.join(romsDir.path, baseName);
+            await File(destPath).writeAsBytes(entry.content as List<int>);
+            log.info('Extracted $baseName from ${file.name}',
+                source: 'Library');
+            if (!existingPaths.contains(destPath)) {
+              final romEntry = _createEntry(destPath, savesDir.path, innerExt);
+              imported.add(romEntry);
+              existingPaths.add(destPath);
+            }
+          }
+        } else {
+          final baseName = p.basename(file.name);
           final destPath = p.join(romsDir.path, baseName);
-          await File(destPath).writeAsBytes(entry.content as List<int>);
+          await File(destPath).writeAsBytes(bytes);
+          log.info('Imported $baseName (${bytes.length} bytes)',
+              source: 'Library');
           if (!existingPaths.contains(destPath)) {
-            final romEntry = _createEntry(destPath, savesDir.path, innerExt);
+            final romEntry = _createEntry(destPath, savesDir.path, ext);
             imported.add(romEntry);
             existingPaths.add(destPath);
           }
         }
-      } else if (_supportedExts.contains(ext)) {
-        final baseName = p.basename(srcPath);
-        final destPath = p.join(romsDir.path, baseName);
-        if (srcPath != destPath) {
-          await File(srcPath).copy(destPath);
-        }
-        if (!existingPaths.contains(destPath)) {
-          final romEntry = _createEntry(destPath, savesDir.path, ext);
-          imported.add(romEntry);
-          existingPaths.add(destPath);
-        }
+      } catch (e, stack) {
+        log.error(
+          'Failed to import ${file.name}: $e\n$stack',
+          source: 'Library',
+        );
       }
     }
 
     if (imported.isNotEmpty) {
       await _saveLibrary([...imported, ...current]);
     }
+    log.info('Import finished: ${imported.length} new game(s)',
+        source: 'Library');
     return imported;
   }
 
@@ -117,7 +165,8 @@ class LibraryService {
   Future<void> markPlayed(String romId) async {
     final entries = await loadLibrary();
     final updated = entries
-        .map((e) => e.id == romId ? e.copyWith(lastPlayedAt: DateTime.now()) : e)
+        .map(
+            (e) => e.id == romId ? e.copyWith(lastPlayedAt: DateTime.now()) : e)
         .toList();
     await _saveLibrary(updated);
   }

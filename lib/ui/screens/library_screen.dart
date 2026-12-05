@@ -4,6 +4,7 @@ import '../../l10n/app_localizations.dart';
 import '../../core/emulator/emulator_engine.dart';
 import '../../core/models/rom_entry.dart';
 import '../../core/services/cheat_storage_service.dart';
+import '../../core/services/debug_log_service.dart';
 import '../../core/services/library_service.dart';
 import '../../core/services/settings_service.dart';
 import 'emulator_screen.dart';
@@ -51,7 +52,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   Future<void> _importRoms() async {
     final l10n = AppLocalizations.of(context)!;
-    final imported = await widget.libraryService.importFromPicker();
+    List<RomEntry> imported;
+    try {
+      imported = await widget.libraryService.importFromPicker();
+    } catch (e, stack) {
+      DebugLogService.instance.error(
+        'ROM import failed: $e\n$stack',
+        source: 'LibraryScreen',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(l10n.romImportFailed)),
+      );
+      return;
+    }
     if (!mounted) return;
     if (imported.isNotEmpty) {
       await _refresh();
@@ -63,6 +77,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<void> _launchGame(RomEntry entry) async {
+    DebugLogService.instance.info(
+      'Opening game: ${entry.title}',
+      source: 'LibraryScreen',
+    );
     await widget.libraryService.markPlayed(entry.id);
     if (!mounted) return;
     await Navigator.of(context).push(

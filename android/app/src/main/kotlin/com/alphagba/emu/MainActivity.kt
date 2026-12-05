@@ -42,6 +42,8 @@ class MainActivity : FlutterActivity() {
     private external fun nativeClearCheats()
     private external fun nativeAddCheat(name: String, code: String)
     private external fun nativeGetMetrics(): DoubleArray
+    private external fun nativeGetLogs(): String
+    private external fun nativeClearLogs()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -163,6 +165,11 @@ class MainActivity : FlutterActivity() {
                                 nativeAddCheat(name, code)
                             }
                         }
+                        result.success(null)
+                    }
+                    "getLogs" -> result.success(nativeGetLogs())
+                    "clearLogs" -> {
+                        nativeClearLogs()
                         result.success(null)
                     }
                     else -> result.notImplemented()
