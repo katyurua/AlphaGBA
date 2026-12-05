@@ -8,6 +8,7 @@ import '../../core/services/settings_service.dart';
 import '../../l10n/app_localizations.dart';
 import 'emulator_screen.dart';
 import 'settings_screen.dart';
+import '../widgets/app_toast.dart';
 
 class LibraryScreen extends StatefulWidget {
   final EmulatorEngine engine;
@@ -57,15 +58,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
       if (imported.isNotEmpty) {
         await _refresh();
         if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(l10n.romImported(imported.length))),
-        );
+        showAppNotice(context, l10n.romImported(imported.length));
       }
     } catch (_) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(l10n.romImportFailed)),
-      );
+      showAppNotice(context, l10n.romImportFailed);
     }
   }
 
@@ -102,9 +99,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   await widget.libraryService.clearManualCover(entry);
                   await _refresh();
                   if (!mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text(l10n.autoCoverRestored)),
-                  );
+                  showAppNotice(context, l10n.autoCoverRestored);
                 },
               ),
             ListTile(

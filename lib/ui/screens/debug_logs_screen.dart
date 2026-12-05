@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../../core/services/debug_log_service.dart';
 import '../../l10n/app_localizations.dart';
+import '../widgets/app_toast.dart';
 
 class DebugLogsScreen extends StatefulWidget {
   final DebugLogService? service;
@@ -57,9 +58,7 @@ class _DebugLogsScreenState extends State<DebugLogsScreen> {
     final text = _entries.map((entry) => entry.format()).join('\n');
     await Clipboard.setData(ClipboardData(text: text));
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(l10n.debugLogsCopied)),
-    );
+    showAppNotice(context, l10n.debugLogsCopied);
   }
 
   Future<void> _clearLogs() async {
@@ -85,9 +84,7 @@ class _DebugLogsScreenState extends State<DebugLogsScreen> {
     await _service.clear();
     await _refresh();
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(l10n.debugLogsCleared)),
-    );
+    showAppNotice(context, l10n.debugLogsCleared);
   }
 
   Color _levelColor(BuildContext context, DebugLogLevel level) {

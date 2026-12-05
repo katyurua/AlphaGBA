@@ -20,6 +20,7 @@ import '../../l10n/app_localizations.dart';
 import '../theme/controller_skins.dart';
 import '../widgets/virtual_controller.dart';
 import 'settings_screen.dart';
+import '../widgets/app_toast.dart';
 
 class EmulatorScreen extends StatefulWidget {
   final RomEntry rom;
@@ -92,9 +93,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       if (!ok) {
         if (!mounted) return;
         final l10n = AppLocalizations.of(context)!;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(l10n.romLoadFailed)),
-        );
+        showAppNotice(context, l10n.romLoadFailed);
         Navigator.of(context).pop();
         return;
       }
@@ -118,9 +117,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       );
       if (!mounted) return;
       final l10n = AppLocalizations.of(context)!;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(l10n.romLoadFailed)),
-      );
+      showAppNotice(context, l10n.romLoadFailed);
       Navigator.of(context).pop();
     }
   }
@@ -288,9 +285,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     final savFile = File(p.join(widget.rom.saveDir, '$romBase.sav'));
     if (!savFile.existsSync()) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(l10n.savNotFound)),
-      );
+      showAppNotice(context, l10n.savNotFound);
       return;
     }
     final bytes = await savFile.readAsBytes();
@@ -300,9 +295,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
       bytes: bytes,
     );
     if (saved != null && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(l10n.exportSavSuccess)),
-      );
+      showAppNotice(context, l10n.exportSavSuccess);
     }
   }
 
@@ -323,9 +316,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     final destSav = File(p.join(widget.rom.saveDir, '$romBase.sav'));
     await destSav.writeAsBytes(bytes, flush: true);
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(l10n.importSavSuccess)),
-    );
+    showAppNotice(context, l10n.importSavSuccess);
     await _startEmulator();
   }
 
@@ -420,9 +411,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                                 if (!ctx.mounted) return;
                                 Navigator.pop(ctx);
                                 if (mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(content: Text(l10n.coverSetSuccess)),
-                                  );
+                                  showAppNotice(context, l10n.coverSetSuccess);
                                 }
                               },
                             ),
@@ -439,10 +428,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                               if (!ctx.mounted) return;
                               Navigator.pop(ctx);
                               if (ok && mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                      content: Text(l10n.saveSuccess(info.slot))),
-                                );
+                                showAppNotice(context, l10n.saveSuccess(info.slot));
                               }
                             },
                             child: Text(l10n.quickSave),
@@ -459,11 +445,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                                 if (!ctx.mounted) return;
                                 Navigator.pop(ctx);
                                 if (ok && mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                        content:
-                                            Text(l10n.loadSuccess(info.slot))),
-                                  );
+                                  showAppNotice(context, l10n.loadSuccess(info.slot));
                                 }
                               },
                               child: Text(l10n.quickLoad),
