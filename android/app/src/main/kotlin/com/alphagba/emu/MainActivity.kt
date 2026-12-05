@@ -12,15 +12,12 @@ import io.flutter.view.TextureRegistry
 class MainActivity : FlutterActivity() {
     companion object {
         init {
-            // mGBA is linked statically/bundled with libalphagba_native.so;
-            // loading a missing standalone library throws UnsatisfiedLinkError.
+            System.loadLibrary("mgba")
             System.loadLibrary("alphagba_native")
         }
     }
 
     private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
-    private var textureWidth = 240
-    private var textureHeight = 160
     private var metricsSink: EventChannel.EventSink? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var metricsRunnable: Runnable? = null
@@ -57,14 +54,14 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "createTexture" -> {
-                        textureWidth = call.argument<Int>("width") ?: 240
-                        textureHeight = call.argument<Int>("height") ?: 160
+                        val width = call.argument<Int>("width") ?: 240
+                        val height = call.argument<Int>("height") ?: 160
                         surfaceProducer?.release()
                         val producer = flutterEngine.renderer.createSurfaceProducer()
-                        producer.setSize(textureWidth, textureHeight)
+                        producer.setSize(width, height)
                         producer.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
                             override fun onSurfaceAvailable() {
-                                nativeSetSurface(producer.surface, textureWidth, textureHeight)
+                                nativeSetSurface(producer.surface, width, height)
                             }
 
                             override fun onSurfaceCleanup() {
@@ -72,15 +69,15 @@ class MainActivity : FlutterActivity() {
                             }
                         })
                         surfaceProducer = producer
-                        nativeSetSurface(producer.surface, textureWidth, textureHeight)
+                        nativeSetSurface(producer.surface, width, height)
                         result.success(producer.id())
                     }
                     "resizeTexture" -> {
-                        textureWidth = call.argument<Int>("width") ?: 240
-                        textureHeight = call.argument<Int>("height") ?: 160
+                        val width = call.argument<Int>("width") ?: 240
+                        val height = call.argument<Int>("height") ?: 160
                         surfaceProducer?.let { producer ->
-                            producer.setSize(textureWidth, textureHeight)
-                            nativeSetSurface(producer.surface, textureWidth, textureHeight)
+                            producer.setSize(width, height)
+                            nativeSetSurface(producer.surface, width, height)
                         }
                         result.success(null)
                     }

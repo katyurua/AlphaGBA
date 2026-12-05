@@ -470,15 +470,20 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                   : Column(
                       children: [
                         hudBar,
-                        Container(
-                          margin: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 6),
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(
-                            color: palette.bezelColor,
-                            borderRadius: BorderRadius.circular(14),
+                        ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxHeight: MediaQuery.of(context).size.height * 0.45,
                           ),
-                          child: Center(child: screenWidget),
+                          child: Container(
+                            margin: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 6),
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: palette.bezelColor,
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Center(child: screenWidget),
+                          ),
                         ),
                         Expanded(
                           child: VirtualController(
