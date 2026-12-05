@@ -427,6 +427,10 @@ void emulationLoop() {
                 }
                 g_rt.core->setVideoBuffer(g_rt.core, g_rt.scratchBuffer.data(), g_rt.videoWidth);
                 for (int s = 0; s < steps - 1; ++s) {
+                    if (!g_rt.running.load(std::memory_order_acquire) ||
+                        g_rt.paused.load(std::memory_order_acquire)) {
+                        break;
+                    }
                     g_rt.core->runFrame(g_rt.core);
                     pumpAudioSamples(g_rt.core, steps);
                     ++emulatedFramesInWindow;
@@ -434,6 +438,10 @@ void emulationLoop() {
                 }
             }
 
+            if (!g_rt.running.load(std::memory_order_acquire) ||
+                g_rt.paused.load(std::memory_order_acquire)) {
+                continue;
+            }
             // 2) 真正零拷贝渲染帧：直接锁定 ANativeWindow_Buffer 并让 mGBA 写入硬件缓冲区
             bool posted = false;
             {
@@ -508,6 +516,9 @@ void emulationLoop() {
             ++totalFrames;
         }
 
+        if (steps > 1) {
+            std::this_thread::yield();
+        }
         // 统计实时 FPS 与倍率
         const auto now = clock::now();
         const double elapsedSec = std::chrono::duration<double>(now - lastStatTime).count();
@@ -792,8 +803,10 @@ Java_com_alphagba_emu_MainActivity_nativeReset(JNIEnv* /*env*/, jobject /*thiz*/
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeUnload(JNIEnv* /*env*/, jobject /*thiz*/) {
     LOGI("nativeUnload");
-    stopLoopInternal();
+    g_rt.paused.store(true, std::memory_order_release);
+    g_rt.running.store(false, std::memory_order_release);
     stopAudioEngine();
+    stopLoopInternal();
     std::lock_guard<std::mutex> lock(g_rt.coreMutex);
     if (g_rt.core) {
         g_rt.core->deinit(g_rt.core);

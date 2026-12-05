@@ -11,6 +11,7 @@ import io.flutter.view.TextureRegistry
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -60,6 +61,7 @@ class MainActivity : FlutterActivity() {
     private var metricsSink: EventChannel.EventSink? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var metricsRunnable: Runnable? = null
+    private val nativeExecutor = Executors.newSingleThreadExecutor()
 
     private external fun nativeInit()
     private external fun nativeSetSurface(surface: Surface?, width: Int, height: Int)
@@ -155,11 +157,15 @@ class MainActivity : FlutterActivity() {
                     "loadRom" -> {
                         val romPath = call.argument<String>("romPath") ?: ""
                         val saveDir = call.argument<String>("saveDir") ?: ""
-                        val res = nativeLoadRom(romPath, saveDir)
-                        val ok = res.isNotEmpty() && res[0] == 1
-                        val w = if (res.size >= 3) res[1] else 240
-                        val h = if (res.size >= 3) res[2] else 160
-                        result.success(mapOf("ok" to ok, "width" to w, "height" to h))
+                        nativeExecutor.execute {
+                            val res = nativeLoadRom(romPath, saveDir)
+                            val ok = res.isNotEmpty() && res[0] == 1
+                            val w = if (res.size >= 3) res[1] else 240
+                            val h = if (res.size >= 3) res[2] else 160
+                            mainHandler.post {
+                                result.success(mapOf("ok" to ok, "width" to w, "height" to h))
+                            }
+                        }
                     }
                     "startLoop" -> {
                         nativeStartLoop()
@@ -180,8 +186,11 @@ class MainActivity : FlutterActivity() {
                     }
                     "unload" -> {
                         stopMetricsTimer()
-                        nativeUnload()
-                        result.success(null)
+                        nativePause()
+                        nativeExecutor.execute {
+                            nativeUnload()
+                            mainHandler.post { result.success(null) }
+                        }
                     }
                     "setSpeedMultiplier" -> {
                         val speed = call.argument<Double>("speed") ?: 1.0
@@ -195,14 +204,23 @@ class MainActivity : FlutterActivity() {
                     }
                     "saveState" -> {
                         val slot = call.argument<Int>("slot") ?: 1
-                        result.success(nativeSaveState(slot))
+                        nativeExecutor.execute {
+                            val ok = nativeSaveState(slot)
+                            mainHandler.post { result.success(ok) }
+                        }
                     }
                     "loadState" -> {
                         val slot = call.argument<Int>("slot") ?: 1
-                        result.success(nativeLoadState(slot))
+                        nativeExecutor.execute {
+                            val ok = nativeLoadState(slot)
+                            mainHandler.post { result.success(ok) }
+                        }
                     }
                     "flushBatterySave" -> {
-                        result.success(nativeFlushBatterySave())
+                        nativeExecutor.execute {
+                            val ok = nativeFlushBatterySave()
+                            mainHandler.post { result.success(ok) }
+                        }
                     }
                     "setMuted" -> {
                         val muted = call.argument<Boolean>("muted") ?: false
