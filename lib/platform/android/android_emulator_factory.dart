@@ -284,11 +284,13 @@ class AndroidSaveManager implements EmulatorSaveManager {
       final file = File(p.join(saveDir, '$romBaseName.ss$slot'));
       if (file.existsSync()) {
         final stat = file.statSync();
+        final thumbFile = File(p.join(saveDir, '$romBaseName.ss$slot.bmp'));
         list.add(SaveSlotInfo(
           slot: slot,
           exists: true,
           updatedAt: stat.modified,
           sizeBytes: stat.size,
+          thumbnailPath: thumbFile.existsSync() ? thumbFile.path : null,
         ));
       } else {
         list.add(SaveSlotInfo(slot: slot, exists: false));

@@ -102,6 +102,25 @@ class SettingsScreen extends StatelessWidget {
                   }).toList(),
                 ),
               ),
+              ListTile(
+                leading: const Icon(Icons.opacity_rounded),
+                title: Text(l10n.controllerOpacity),
+                subtitle: Slider(
+                  value: settings.controllerOpacity,
+                  min: 0.3,
+                  max: 1.0,
+                  divisions: 7,
+                  onChanged: (v) => settingsService
+                      .update(settings.copyWith(controllerOpacity: v)),
+                ),
+              ),
+              SwitchListTile(
+                secondary: const Icon(Icons.sports_esports_outlined),
+                title: Text(l10n.autoHideGamepad),
+                value: settings.autoHideControlsOnGamepad,
+                onChanged: (v) => settingsService.update(
+                    settings.copyWith(autoHideControlsOnGamepad: v)),
+              ),
               SwitchListTile(
                 secondary: const Icon(Icons.vibration_rounded),
                 title: Text(l10n.hapticFeedback),

@@ -150,14 +150,35 @@ class LibraryService {
     return imported;
   }
 
+  String? _readGameCode(String romPath, GamePlatform platform) {
+    try {
+      final raf = File(romPath).openSync(mode: FileMode.read);
+      try {
+        final offset = platform == GamePlatform.gba ? 0xAC : 0x13F;
+        if (raf.lengthSync() < offset + 4) return null;
+        raf.setPositionSync(offset);
+        final bytes = raf.readSync(4);
+        final valid = bytes.every((b) => b >= 0x30 && b <= 0x5A);
+        if (!valid) return null;
+        return String.fromCharCodes(bytes);
+      } finally {
+        raf.closeSync();
+      }
+    } catch (_) {
+      return null;
+    }
+  }
+
   RomEntry _createEntry(String destPath, String saveDir, String ext) {
     final title = p.basenameWithoutExtension(destPath);
+    final platform = GamePlatform.fromExtension(ext);
     return RomEntry(
       id: '${DateTime.now().microsecondsSinceEpoch}_${title.hashCode}',
       title: title,
       romPath: destPath,
       saveDir: saveDir,
-      platform: GamePlatform.fromExtension(ext),
+      platform: platform,
+      gameCode: _readGameCode(destPath, platform),
       addedAt: DateTime.now(),
     );
   }

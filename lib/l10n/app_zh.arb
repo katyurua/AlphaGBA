@@ -134,5 +134,33 @@
   "debugLogsClear": "清空日志",
   "debugLogsClearConfirm": "确定清空所有调试日志吗？",
   "debugLogsCopied": "日志已复制到剪贴板。",
-  "debugLogsCleared": "日志已清空。"
+  "debugLogsCleared": "日志已清空。",
+  "controllerOpacity": "虚拟按键透明度",
+  "autoHideGamepad": "连接手柄时自动隐藏虚拟按键",
+  "continuePlaying": "继续游玩",
+  "playNow": "继续",
+  "confirmOverwriteSave": "确定覆盖存档位 {slot} 吗？",
+  "@confirmOverwriteSave": {
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
+  "confirmLoadSave": "确定读取存档位 {slot} 吗？当前未保存进度将丢失。",
+  "@confirmLoadSave": {
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
+  "exportSav": "导出 .sav 存档",
+  "importSav": "导入 .sav 存档",
+  "exportSavSuccess": "已导出卡带存档 (.sav)。",
+  "importSavSuccess": "已导入卡带存档 (.sav)，正在重启游戏...",
+  "savNotFound": "当前游戏暂无 .sav 卡带存档文件。",
+  "turboA": "连A",
+  "turboB": "连B",
+  "showTouchControls": "显示虚拟按键"
 }

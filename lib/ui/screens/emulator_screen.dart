@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -43,6 +45,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   final FocusNode _focusNode = FocusNode();
   double _currentSpeed = 1.0;
   bool _paused = false;
+  bool _hideTouchForGamepad = false;
   Timer? _autoSaveTimer;
   List<CheatCode> _cheats = [];
 
@@ -145,6 +148,12 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     final btn = _mapPhysicalKey(event.logicalKey);
     if (btn == null) return KeyEventResult.ignored;
     widget.engine.input.setButtonState(btn, pressed);
+
+    if (pressed &&
+        !_hideTouchForGamepad &&
+        widget.settingsService.notifier.value.autoHideControlsOnGamepad) {
+      setState(() => _hideTouchForGamepad = true);
+    }
     return KeyEventResult.handled;
   }
 
@@ -204,6 +213,74 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     setState(() => _paused = !_paused);
   }
 
+  Future<bool> _confirmDialog(String message) async {
+    final l10n = AppLocalizations.of(context)!;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(l10n.cancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(l10n.confirm),
+          ),
+        ],
+      ),
+    );
+    return ok == true;
+  }
+
+  Future<void> _exportBatterySav(String romBase) async {
+    final l10n = AppLocalizations.of(context)!;
+    await widget.engine.saveManager.flushBatterySave();
+    final savFile = File(p.join(widget.rom.saveDir, '$romBase.sav'));
+    if (!savFile.existsSync()) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(l10n.savNotFound)),
+      );
+      return;
+    }
+    final bytes = await savFile.readAsBytes();
+    final saved = await FilePicker.platform.saveFile(
+      dialogTitle: l10n.exportSav,
+      fileName: '$romBase.sav',
+      bytes: bytes,
+    );
+    if (saved != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(l10n.exportSavSuccess)),
+      );
+    }
+  }
+
+  Future<void> _importBatterySav(String romBase) async {
+    final l10n = AppLocalizations.of(context)!;
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['sav', 'srm'],
+      withData: true,
+    );
+    if (result == null || result.files.isEmpty) return;
+    final file = result.files.first;
+    final bytes = file.bytes ??
+        (file.path != null ? await File(file.path!).readAsBytes() : null);
+    if (bytes == null) return;
+
+    await widget.engine.controller.unload();
+    final destSav = File(p.join(widget.rom.saveDir, '$romBase.sav'));
+    await destSav.writeAsBytes(bytes, flush: true);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(l10n.importSavSuccess)),
+    );
+    await _startEmulator();
+  }
+
   Future<void> _openSaveStatesSheet() async {
     final l10n = AppLocalizations.of(context)!;
     final romBase = p.basenameWithoutExtension(widget.rom.romPath);
@@ -214,57 +291,128 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       builder: (ctx) => SafeArea(
-        child: ListView.builder(
-          shrinkWrap: true,
-          itemCount: slots.length,
-          itemBuilder: (_, idx) {
-            final info = slots[idx];
-            return ListTile(
-              leading: CircleAvatar(child: Text('${info.slot}')),
-              title: Text(l10n.saveSlot(info.slot)),
-              subtitle: Text(
-                info.exists
-                    ? info.updatedAt!.toLocal().toString().substring(0, 16)
-                    : l10n.emptySlot,
-              ),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextButton(
-                    onPressed: () async {
-                      final ok =
-                          await widget.engine.saveManager.saveState(info.slot);
-                      if (!ctx.mounted) return;
-                      Navigator.pop(ctx);
-                      if (ok && mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text(l10n.saveSuccess(info.slot))),
-                        );
-                      }
-                    },
-                    child: Text(l10n.quickSave),
-                  ),
-                  if (info.exists)
-                    FilledButton.tonal(
-                      onPressed: () async {
-                        final ok = await widget.engine.saveManager
-                            .loadState(info.slot);
-                        if (!ctx.mounted) return;
-                        Navigator.pop(ctx);
-                        if (ok && mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                                content: Text(l10n.loadSuccess(info.slot))),
-                          );
-                        }
-                      },
-                      child: Text(l10n.quickLoad),
+        child: Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                child: Row(
+                  children: [
+                    Text(
+                      l10n.saveStates,
+                      style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
                     ),
-                ],
+                    const Spacer(),
+                    TextButton.icon(
+                      icon: const Icon(Icons.upload_file_rounded, size: 18),
+                      label: Text(l10n.importSav),
+                      onPressed: () async {
+                        Navigator.pop(ctx);
+                        await _importBatterySav(romBase);
+                      },
+                    ),
+                    TextButton.icon(
+                      icon: const Icon(Icons.download_rounded, size: 18),
+                      label: Text(l10n.exportSav),
+                      onPressed: () async {
+                        Navigator.pop(ctx);
+                        await _exportBatterySav(romBase);
+                      },
+                    ),
+                  ],
+                ),
               ),
-            );
-          },
+              const Divider(height: 1),
+              Flexible(
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: slots.length,
+                  itemBuilder: (_, idx) {
+                    final info = slots[idx];
+                    final thumb = info.thumbnailPath != null
+                        ? File(info.thumbnailPath!)
+                        : null;
+                    return ListTile(
+                      leading: thumb != null && thumb.existsSync()
+                          ? ClipRRect(
+                              borderRadius: BorderRadius.circular(6),
+                              child: Image.file(
+                                thumb,
+                                width: 54,
+                                height: 36,
+                                fit: BoxFit.cover,
+                                filterQuality: FilterQuality.none,
+                              ),
+                            )
+                          : CircleAvatar(child: Text('${info.slot}')),
+                      title: Text(l10n.saveSlot(info.slot)),
+                      subtitle: Text(
+                        info.exists
+                            ? info.updatedAt!
+                                .toLocal()
+                                .toString()
+                                .substring(0, 16)
+                            : l10n.emptySlot,
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          TextButton(
+                            onPressed: () async {
+                              if (info.exists) {
+                                final confirmed = await _confirmDialog(
+                                  l10n.confirmOverwriteSave(info.slot),
+                                );
+                                if (!confirmed) return;
+                              }
+                              final ok = await widget.engine.saveManager
+                                  .saveState(info.slot);
+                              if (!ctx.mounted) return;
+                              Navigator.pop(ctx);
+                              if (ok && mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                      content: Text(l10n.saveSuccess(info.slot))),
+                                );
+                              }
+                            },
+                            child: Text(l10n.quickSave),
+                          ),
+                          if (info.exists)
+                            FilledButton.tonal(
+                              onPressed: () async {
+                                final confirmed = await _confirmDialog(
+                                  l10n.confirmLoadSave(info.slot),
+                                );
+                                if (!confirmed) return;
+                                final ok = await widget.engine.saveManager
+                                    .loadState(info.slot);
+                                if (!ctx.mounted) return;
+                                Navigator.pop(ctx);
+                                if (ok && mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                        content:
+                                            Text(l10n.loadSuccess(info.slot))),
+                                  );
+                                }
+                              },
+                              child: Text(l10n.quickLoad),
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -393,6 +541,7 @@ class _EmulatorScreenState extends State<EmulatorScreen>
         final palette = getSkinPalette(settings.skin);
         final isLandscape =
             MediaQuery.of(context).orientation == Orientation.landscape;
+        final showTouch = !_hideTouchForGamepad || !settings.autoHideControlsOnGamepad;
 
         final screenWidget = ValueListenableBuilder<int?>(
           valueListenable: widget.engine.renderer.textureId,
@@ -475,18 +624,37 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                                 ),
                               ),
                               const SizedBox(height: 6),
-                              speedBar,
+                              ConstrainedBox(
+                                constraints:
+                                    const BoxConstraints(maxWidth: 320),
+                                child: speedBar,
+                              ),
                             ],
                           ),
                         ),
-                        Positioned.fill(
-                          child: VirtualController(
-                            input: widget.engine.input,
-                            palette: palette,
-                            hapticEnabled: settings.hapticFeedback,
-                            isLandscape: true,
+                        if (showTouch)
+                          Positioned.fill(
+                            child: VirtualController(
+                              input: widget.engine.input,
+                              palette: palette,
+                              hapticEnabled: settings.hapticFeedback,
+                              opacity: settings.controllerOpacity,
+                              turboALabel: l10n.turboA,
+                              turboBLabel: l10n.turboB,
+                              isLandscape: true,
+                            ),
+                          )
+                        else
+                          Positioned(
+                            bottom: 12,
+                            right: 12,
+                            child: FloatingActionButton.small(
+                              onPressed: () =>
+                                  setState(() => _hideTouchForGamepad = false),
+                              tooltip: l10n.showTouchControls,
+                              child: const Icon(Icons.gamepad_rounded),
+                            ),
                           ),
-                        ),
                         Positioned(top: 6, left: 0, right: 0, child: hudBar),
                       ],
                     )
@@ -514,12 +682,24 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                           child: speedBar,
                         ),
                         Expanded(
-                          child: VirtualController(
-                            input: widget.engine.input,
-                            palette: palette,
-                            hapticEnabled: settings.hapticFeedback,
-                            isLandscape: false,
-                          ),
+                          child: showTouch
+                              ? VirtualController(
+                                  input: widget.engine.input,
+                                  palette: palette,
+                                  hapticEnabled: settings.hapticFeedback,
+                                  opacity: settings.controllerOpacity,
+                                  turboALabel: l10n.turboA,
+                                  turboBLabel: l10n.turboB,
+                                  isLandscape: false,
+                                )
+                              : Center(
+                                  child: OutlinedButton.icon(
+                                    onPressed: () => setState(
+                                        () => _hideTouchForGamepad = false),
+                                    icon: const Icon(Icons.gamepad_rounded),
+                                    label: Text(l10n.showTouchControls),
+                                  ),
+                                ),
                         ),
                       ],
                     ),

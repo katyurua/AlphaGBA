@@ -3,16 +3,18 @@ class SaveSlotInfo {
   final bool exists;
   final DateTime? updatedAt;
   final int sizeBytes;
+  final String? thumbnailPath;
 
   const SaveSlotInfo({
     required this.slot,
     required this.exists,
     this.updatedAt,
     this.sizeBytes = 0,
+    this.thumbnailPath,
   });
 }
 
-/// 模拟器存档抽象接口（即时存档 + 卡带 SRAM 自动保存）
+/// 模拟器存档抽象接口（即时存档缩略图 + 卡带 SRAM 导入导出）
 abstract class EmulatorSaveManager {
   Future<bool> saveState(int slot);
   Future<bool> loadState(int slot);

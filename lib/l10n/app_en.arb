@@ -134,5 +134,33 @@
   "debugLogsClear": "Clear logs",
   "debugLogsClearConfirm": "Clear all debug logs?",
   "debugLogsCopied": "Logs copied to clipboard.",
-  "debugLogsCleared": "Logs cleared."
+  "debugLogsCleared": "Logs cleared.",
+  "controllerOpacity": "Virtual Button Opacity",
+  "autoHideGamepad": "Hide Touch Controls on Gamepad",
+  "continuePlaying": "Continue Playing",
+  "playNow": "Play",
+  "confirmOverwriteSave": "Overwrite Slot {slot}?",
+  "@confirmOverwriteSave": {
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
+  "confirmLoadSave": "Load Slot {slot}? Unsaved progress will be lost.",
+  "@confirmLoadSave": {
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
+  "exportSav": "Export .sav",
+  "importSav": "Import .sav",
+  "exportSavSuccess": "Exported battery save (.sav).",
+  "importSavSuccess": "Imported battery save (.sav). Restarting game...",
+  "savNotFound": "No battery save (.sav) found for this game yet.",
+  "turboA": "TA",
+  "turboB": "TB",
+  "showTouchControls": "Show Touch Controls"
 }

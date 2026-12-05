@@ -16,6 +16,8 @@ class EmulatorSettings {
   final int audioBufferSize; // 512, 1024, 2048, 4096
   final int audioSampleRate; // 32768, 44100, 48000
   final bool hapticFeedback;
+  final double controllerOpacity; // 0.3 - 1.0
+  final bool autoHideControlsOnGamepad;
   final bool showFps;
   final bool crispPixelFilter;
 
@@ -39,6 +41,8 @@ class EmulatorSettings {
     this.audioBufferSize = 2048,
     this.audioSampleRate = 48000,
     this.hapticFeedback = true,
+    this.controllerOpacity = 0.9,
+    this.autoHideControlsOnGamepad = true,
     this.showFps = true,
     this.crispPixelFilter = true,
     this.interframeBlending = false,
@@ -62,6 +66,8 @@ class EmulatorSettings {
     int? audioBufferSize,
     int? audioSampleRate,
     bool? hapticFeedback,
+    double? controllerOpacity,
+    bool? autoHideControlsOnGamepad,
     bool? showFps,
     bool? crispPixelFilter,
     bool? interframeBlending,
@@ -84,6 +90,9 @@ class EmulatorSettings {
       audioBufferSize: audioBufferSize ?? this.audioBufferSize,
       audioSampleRate: audioSampleRate ?? this.audioSampleRate,
       hapticFeedback: hapticFeedback ?? this.hapticFeedback,
+      controllerOpacity: controllerOpacity ?? this.controllerOpacity,
+      autoHideControlsOnGamepad:
+          autoHideControlsOnGamepad ?? this.autoHideControlsOnGamepad,
       showFps: showFps ?? this.showFps,
       crispPixelFilter: crispPixelFilter ?? this.crispPixelFilter,
       interframeBlending: interframeBlending ?? this.interframeBlending,
@@ -122,6 +131,8 @@ class EmulatorSettings {
         'audioBufferSize': audioBufferSize,
         'audioSampleRate': audioSampleRate,
         'hapticFeedback': hapticFeedback,
+        'controllerOpacity': controllerOpacity,
+        'autoHideControlsOnGamepad': autoHideControlsOnGamepad,
         'showFps': showFps,
         'crispPixelFilter': crispPixelFilter,
         'interframeBlending': interframeBlending,
@@ -148,6 +159,10 @@ class EmulatorSettings {
       audioBufferSize: (json['audioBufferSize'] as num?)?.toInt() ?? 2048,
       audioSampleRate: (json['audioSampleRate'] as num?)?.toInt() ?? 48000,
       hapticFeedback: json['hapticFeedback'] as bool? ?? true,
+      controllerOpacity:
+          (json['controllerOpacity'] as num?)?.toDouble() ?? 0.9,
+      autoHideControlsOnGamepad:
+          json['autoHideControlsOnGamepad'] as bool? ?? true,
       showFps: json['showFps'] as bool? ?? true,
       crispPixelFilter: json['crispPixelFilter'] as bool? ?? true,
       interframeBlending: json['interframeBlending'] as bool? ?? false,

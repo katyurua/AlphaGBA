@@ -1,12 +1,11 @@
 import 'package:flutter/material.dart';
-import '../../l10n/app_localizations.dart';
 
 import '../../core/emulator/emulator_engine.dart';
 import '../../core/models/rom_entry.dart';
 import '../../core/services/cheat_storage_service.dart';
-import '../../core/services/debug_log_service.dart';
 import '../../core/services/library_service.dart';
 import '../../core/services/settings_service.dart';
+import '../../l10n/app_localizations.dart';
 import 'emulator_screen.dart';
 import 'settings_screen.dart';
 
@@ -52,35 +51,25 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   Future<void> _importRoms() async {
     final l10n = AppLocalizations.of(context)!;
-    List<RomEntry> imported;
     try {
-      imported = await widget.libraryService.importFromPicker();
-    } catch (e, stack) {
-      DebugLogService.instance.error(
-        'ROM import failed: $e\n$stack',
-        source: 'LibraryScreen',
-      );
+      final imported = await widget.libraryService.importFromPicker();
+      if (!mounted) return;
+      if (imported.isNotEmpty) {
+        await _refresh();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(l10n.romImported(imported.length))),
+        );
+      }
+    } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(l10n.romImportFailed)),
-      );
-      return;
-    }
-    if (!mounted) return;
-    if (imported.isNotEmpty) {
-      await _refresh();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(l10n.romImported(imported.length))),
       );
     }
   }
 
   Future<void> _launchGame(RomEntry entry) async {
-    DebugLogService.instance.info(
-      'Opening game: ${entry.title}',
-      source: 'LibraryScreen',
-    );
     await widget.libraryService.markPlayed(entry.id);
     if (!mounted) return;
     await Navigator.of(context).push(
@@ -124,6 +113,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
+    final lastPlayed = _games.where((g) => g.lastPlayedAt != null).firstOrNull;
     final filtered = _games.where((g) {
       if (_filter != null && g.platform != _filter) return false;
       if (_query.isNotEmpty &&
@@ -171,6 +161,35 @@ class _LibraryScreenState extends State<LibraryScreen> {
       ),
       body: Column(
         children: [
+          if (lastPlayed != null && _query.isEmpty && _filter == null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: Card(
+                color: Theme.of(context).colorScheme.primaryContainer,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16)),
+                child: ListTile(
+                  leading: const CircleAvatar(
+                    child: Icon(Icons.play_arrow_rounded),
+                  ),
+                  title: Text(
+                    lastPlayed.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: Text(
+                    '${l10n.continuePlaying} · ${lastPlayed.platform.badgeLabel}'
+                    '${lastPlayed.gameCode != null ? ' · ${lastPlayed.gameCode}' : ''}',
+                  ),
+                  trailing: FilledButton(
+                    onPressed: () => _launchGame(lastPlayed),
+                    child: Text(l10n.playNow),
+                  ),
+                  onTap: () => _launchGame(lastPlayed),
+                ),
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
             child: TextField(
@@ -364,6 +383,27 @@ class _GameCard extends StatelessWidget {
                         color: Colors.white.withValues(alpha: 0.85),
                       ),
                     ),
+                    if (game.gameCode != null)
+                      Positioned(
+                        bottom: 8,
+                        left: 8,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.35),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            game.gameCode!,
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
                     Positioned(
                       top: 8,
                       right: 8,

@@ -123,6 +123,11 @@ struct EmulatorRuntime {
     unsigned videoWidth = 240;
     unsigned videoHeight = 160;
     std::vector<color_t> scratchBuffer;
+    std::vector<color_t> lastFrame;
+    std::string saveDir;
+    std::string romBase;
+    std::atomic<int> pendingThumbSlot{0};
+    std::atomic<bool> loggedFirstAudio{false};
 
     std::atomic<bool> running{false};
     std::atomic<bool> paused{false};
@@ -175,36 +180,62 @@ aaudio_data_callback_result_t audioDataCallback(
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
-void startAudioEngine() {
-    if (g_rt.audioStream != nullptr) return;
-
+AAudioStream* openAaudioWithMode(int32_t sr, aaudio_performance_mode_t mode, aaudio_result_t* outRes) {
     AAudioStreamBuilder* builder = nullptr;
     if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK || !builder) {
-        LOGE("Failed to create AAudioStreamBuilder");
-        return;
+        *outRes = AAUDIO_ERROR_NO_MEMORY;
+        return nullptr;
     }
-
     AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
-    const int32_t sr = g_rt.activeSampleRate.load(std::memory_order_relaxed);
     AAudioStreamBuilder_setSampleRate(builder, sr);
     AAudioStreamBuilder_setChannelCount(builder, 2);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
-    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
+    AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC);
+    AAudioStreamBuilder_setPerformanceMode(builder, mode);
     AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
     AAudioStreamBuilder_setDataCallback(builder, audioDataCallback, &g_rt);
 
     AAudioStream* stream = nullptr;
-    aaudio_result_t res = AAudioStreamBuilder_openStream(builder, &stream);
+    *outRes = AAudioStreamBuilder_openStream(builder, &stream);
     AAudioStreamBuilder_delete(builder);
+    return stream;
+}
 
+void startAudioEngine() {
+    if (g_rt.audioStream != nullptr) return;
+
+    const int32_t requestedSr = g_rt.activeSampleRate.load(std::memory_order_relaxed);
+    aaudio_result_t res = AAUDIO_OK;
+    AAudioStream* stream = openAaudioWithMode(requestedSr, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY, &res);
+    if (res != AAUDIO_OK || !stream) {
+        LOGW("AAudio LOW_LATENCY failed (%d), falling back to PERFORMANCE_MODE_NONE", res);
+        stream = openAaudioWithMode(requestedSr, AAUDIO_PERFORMANCE_MODE_NONE, &res);
+    }
     if (res != AAUDIO_OK || !stream) {
         LOGE("AAudioStreamBuilder_openStream failed: %d", res);
         return;
     }
 
+    const int32_t actualSr = AAudioStream_getSampleRate(stream);
+    if (actualSr > 0 && actualSr != requestedSr) {
+        LOGI("AAudio hardware sample rate=%d Hz (requested %d Hz)", actualSr, requestedSr);
+        g_rt.activeSampleRate.store(actualSr, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(g_rt.coreMutex);
+        if (g_rt.core) {
+            unsigned freq = g_rt.core->frequency(g_rt.core);
+            if (freq > 0) {
+                blip_t* left = g_rt.core->getAudioChannel(g_rt.core, 0);
+                blip_t* right = g_rt.core->getAudioChannel(g_rt.core, 1);
+                if (left) blip_set_rates(left, freq, actualSr);
+                if (right) blip_set_rates(right, freq, actualSr);
+            }
+        }
+    }
+
     g_rt.audioStream = stream;
-    AAudioStream_requestStart(stream);
-    LOGI("AAudio low-latency stream started (%d Hz)", sr);
+    aaudio_result_t startRes = AAudioStream_requestStart(stream);
+    LOGI("AAudio stream started (sr=%d Hz, startRes=%d)", actualSr > 0 ? actualSr : requestedSr, startRes);
 }
 
 void stopAudioEngine() {
@@ -233,7 +264,10 @@ void pumpAudioSamples(struct mCore* core, int speedStepCount) {
     if (produced <= 0) return;
 
     if (speedStepCount <= 1) {
-        g_rt.audioRing.write(g_rt.tempAudioBuf.data(), static_cast<size_t>(produced));
+        const size_t written = g_rt.audioRing.write(g_rt.tempAudioBuf.data(), static_cast<size_t>(produced));
+        if (!g_rt.loggedFirstAudio.exchange(true, std::memory_order_relaxed)) {
+            LOGI("Audio: first %d samples pumped (ring write=%zu)", produced, written);
+        }
     } else {
         // 高倍速（如 5x / 10x）下按步长抽样写入，防止环形缓冲区溢出
         size_t downsampled = 0;
@@ -316,9 +350,18 @@ void emulationLoop() {
                             ? buf.width
                             : static_cast<int32_t>(g_rt.videoWidth);
                         for (int32_t y = 0; y < maxH; ++y) {
-                            uint32_t* row = pixels + y * buf.stride;
-                            for (int32_t x = 0; x < maxW; ++x) {
-                                row[x] |= 0xFF000000u;
+                            fillOpaqueAlphaRow(pixels + y * buf.stride, maxW);
+                        }
+                        const int thumbSlot = g_rt.pendingThumbSlot.exchange(0, std::memory_order_relaxed);
+                        if (thumbSlot > 0 && !g_rt.saveDir.empty() && !g_rt.romBase.empty()) {
+                            const std::string thumbPath = g_rt.saveDir + "/" + g_rt.romBase + ".ss" + std::to_string(thumbSlot) + ".bmp";
+                            writeBmpThumbnail(thumbPath, pixels, maxW, maxH, buf.stride);
+                        }
+                        // 仅在暂停前或刚恢复时缓存尺寸，供切后台恢复重绘使用（正常帧不拷贝）
+                        if (g_rt.paused.load(std::memory_order_relaxed)) {
+                            g_rt.lastFrame.resize(static_cast<size_t>(maxW) * maxH);
+                            for (int32_t y = 0; y < maxH; ++y) {
+                                std::memcpy(g_rt.lastFrame.data() + y * maxW, pixels + y * buf.stride, static_cast<size_t>(maxW) * 4);
                             }
                         }
                         ANativeWindow_unlockAndPost(g_rt.window);
@@ -380,14 +423,12 @@ void emulationLoop() {
             lastLoopLogTime = now;
         }
 
-        // 1x 正常速度下精准节拍同步；>=10x 极限模式下不休眠以释放全部 CPU 算力
-        if (steps < 10) {
-            nextFrameTime += std::chrono::nanoseconds(static_cast<int64_t>(kTargetFrameDurationNs));
-            if (nextFrameTime > clock::now()) {
-                std::this_thread::sleep_until(nextFrameTime);
-            } else {
-                nextFrameTime = clock::now();
-            }
+        // 所有倍速均按目标帧率精准节拍同步（X8=478FPS, X16=956FPS），防止 CPU 空转过热
+        nextFrameTime += std::chrono::nanoseconds(static_cast<int64_t>(kTargetFrameDurationNs));
+        if (nextFrameTime > clock::now()) {
+            std::this_thread::sleep_until(nextFrameTime);
+        } else {
+            nextFrameTime = clock::now();
         }
     }
 
@@ -399,6 +440,59 @@ void emulationLoop() {
         static_cast<unsigned long long>(lockFailures));
 }
 
+
+
+void writeBmpThumbnail(const std::string& path, const uint32_t* pixels, int32_t w, int32_t h, int32_t stride) {
+    if (path.empty() || !pixels || w <= 0 || h <= 0) return;
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return;
+    const int rowBytes = w * 3;
+    const int pad = (4 - (rowBytes % 4)) % 4;
+    const uint32_t imgSize = static_cast<uint32_t>((rowBytes + pad) * h);
+    const uint32_t fileSize = 54u + imgSize;
+    uint8_t header[54] = {0};
+    header[0] = 'B'; header[1] = 'M';
+    std::memcpy(header + 2, &fileSize, 4);
+    uint32_t offset = 54;
+    std::memcpy(header + 10, &offset, 4);
+    uint32_t dibSize = 40;
+    std::memcpy(header + 14, &dibSize, 4);
+    std::memcpy(header + 18, &w, 4);
+    std::memcpy(header + 22, &h, 4);
+    uint16_t planes = 1, bpp = 24;
+    std::memcpy(header + 26, &planes, 2);
+    std::memcpy(header + 28, &bpp, 2);
+    std::memcpy(header + 34, &imgSize, 4);
+    std::fwrite(header, 1, 54, f);
+
+    std::vector<uint8_t> rowBuf(static_cast<size_t>(rowBytes + pad), 0);
+    for (int32_t y = h - 1; y >= 0; --y) {
+        const uint32_t* src = pixels + y * stride;
+        for (int32_t x = 0; x < w; ++x) {
+            const uint32_t c = src[x];
+            rowBuf[x * 3 + 0] = static_cast<uint8_t>((c >> 16) & 0xFF); // B
+            rowBuf[x * 3 + 1] = static_cast<uint8_t>((c >> 8) & 0xFF);  // G
+            rowBuf[x * 3 + 2] = static_cast<uint8_t>(c & 0xFF);         // R
+        }
+        std::fwrite(rowBuf.data(), 1, rowBuf.size(), f);
+    }
+    std::fclose(f);
+}
+
+inline void fillOpaqueAlphaRow(uint32_t* row, int32_t width) {
+    int32_t x = 0;
+    if ((reinterpret_cast<uintptr_t>(row) & 7u) == 0) {
+        auto* row64 = reinterpret_cast<uint64_t*>(row);
+        const int32_t pairs = width / 2;
+        for (int32_t i = 0; i < pairs; ++i) {
+            row64[i] |= 0xFF000000FF000000ULL;
+        }
+        x = pairs * 2;
+    }
+    for (; x < width; ++x) {
+        row[x] |= 0xFF000000u;
+    }
+}
 
 void applyOptionsToCoreLocked(struct mCore* core) {
     if (!core) return;
@@ -413,12 +507,15 @@ void applyOptionsToCoreLocked(struct mCore* core) {
     mCoreLoadConfig(core);
     core->setAudioBufferSize(core, static_cast<size_t>(opt.audioBufferSize));
 
+    mCoreConfigSetDefaultIntValue(&core->config, "mute", 0);
+    mCoreConfigSetDefaultIntValue(&core->config, "volume", 0x100);
+    const int32_t sr = g_rt.activeSampleRate.load(std::memory_order_relaxed);
     unsigned freq = core->frequency(core);
     if (freq > 0) {
         blip_t* left = core->getAudioChannel(core, 0);
         blip_t* right = core->getAudioChannel(core, 1);
-        if (left) blip_set_rates(left, freq, opt.audioSampleRate);
-        if (right) blip_set_rates(right, freq, opt.audioSampleRate);
+        if (left) blip_set_rates(left, freq, sr);
+        if (right) blip_set_rates(right, freq, sr);
     }
 }
 
@@ -468,6 +565,18 @@ Java_com_alphagba_emu_MainActivity_nativeSetSurface(
                 width,
                 height,
                 geometryResult);
+            if (g_rt.paused.load(std::memory_order_relaxed) && !g_rt.lastFrame.empty()) {
+                ANativeWindow_Buffer buf{};
+                if (ANativeWindow_lock(g_rt.window, &buf, nullptr) == 0) {
+                    const int32_t maxH = buf.height < static_cast<int32_t>(g_rt.videoHeight) ? buf.height : static_cast<int32_t>(g_rt.videoHeight);
+                    const int32_t maxW = buf.width < static_cast<int32_t>(g_rt.videoWidth) ? buf.width : static_cast<int32_t>(g_rt.videoWidth);
+                    auto* dst = static_cast<uint32_t*>(buf.bits);
+                    for (int32_t y = 0; y < maxH; ++y) {
+                        std::memcpy(dst + y * buf.stride, g_rt.lastFrame.data() + y * maxW, static_cast<size_t>(maxW) * 4);
+                    }
+                    ANativeWindow_unlockAndPost(g_rt.window);
+                }
+            }
         } else {
             LOGE("ANativeWindow_fromSurface failed (%dx%d)", width, height);
         }
@@ -493,6 +602,15 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
 
     LOGI("Loading ROM: %s", romPath.c_str());
     LOGI("Save directory: %s", saveDir.c_str());
+    {
+        std::lock_guard<std::mutex> lock(g_rt.coreMutex);
+        g_rt.saveDir = saveDir;
+        const size_t slash = romPath.find_last_of('/');
+        const std::string fname = (slash == std::string::npos) ? romPath : romPath.substr(slash + 1);
+        const size_t dot = fname.find_last_of('.');
+        g_rt.romBase = (dot == std::string::npos) ? fname : fname.substr(0, dot);
+        g_rt.loggedFirstAudio.store(false, std::memory_order_relaxed);
+    }
 
     int outArr[3] = {0, 240, 160};
     {
@@ -640,6 +758,9 @@ Java_com_alphagba_emu_MainActivity_nativeSaveState(JNIEnv* /*env*/, jobject /*th
         return JNI_FALSE;
     }
     const bool ok = mCoreSaveState(g_rt.core, slot, SAVESTATE_ALL);
+    if (ok) {
+        g_rt.pendingThumbSlot.store(slot, std::memory_order_relaxed);
+    }
     LOGI("saveState(%d): %s", slot, ok ? "ok" : "failed");
     return ok ? JNI_TRUE : JNI_FALSE;
 }
