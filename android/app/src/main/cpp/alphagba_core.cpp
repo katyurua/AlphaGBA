@@ -389,9 +389,10 @@ bool lockstepWait(struct mLockstep* lockstep, unsigned mask) {
     return !g_lockstep.aborted.load(std::memory_order_acquire);
 }
 
-void lockstepAddCycles(struct mLockstep* /*lockstep*/, int id, int32_t /*cycles*/) {
+void lockstepAddCycles(struct mLockstep* /*lockstep*/, int id, int32_t cycles) {
     if (id < 0 || id >= 2) return;
     std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+    g_lockstep.totalCycles[id] += cycles;
     g_lockstep.cv.notify_all();
 }
 
@@ -401,9 +402,9 @@ int32_t lockstepUseCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
     g_lockstep.totalCycles[id] += cycles;
     if (lockstep && lockstep->attached > 1) {
         const int other = 1 - id;
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(12);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
         while (bothSlotsActive() &&
-               (g_lockstep.totalCycles[id] - g_lockstep.totalCycles[other]) > 4096 &&
+               (g_lockstep.totalCycles[id] - g_lockstep.totalCycles[other]) > 8192 &&
                std::chrono::steady_clock::now() < deadline) {
             g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(1));
         }
@@ -503,6 +504,8 @@ void attachDualLockstep() {
         for (int i = 0; i < 2; ++i) {
             GBASIOLockstepNodeCreate(&g_lockstep.gbaNodes[i]);
             GBASIOLockstepAttachNode(&g_lockstep.gba, &g_lockstep.gbaNodes[i]);
+            LOGI("GBA Lockstep node[%d] attached (id=%d, attached=%d)",
+                 i, g_lockstep.gbaNodes[i].id, g_lockstep.gba.d.attached);
             g_lockstep.nodeAttached[i] = true;
             auto* gba = static_cast<struct GBA*>(g_rt.slots[i].core->board);
             if (gba) GBASIOSetDriver(&gba->sio, &g_lockstep.gbaNodes[i].d, SIO_MULTI);
