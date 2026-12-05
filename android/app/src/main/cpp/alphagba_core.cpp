@@ -201,9 +201,10 @@ struct LockstepCoordinator {
 
 LockstepCoordinator g_lockstep;
 
-void lockstepSignal(struct mLockstep* /*lockstep*/, unsigned /*mask*/) {
+bool lockstepSignal(struct mLockstep* /*lockstep*/, unsigned /*mask*/) {
     std::lock_guard<std::mutex> lock(g_lockstep.mutex);
     g_lockstep.cv.notify_all();
+    return true;
 }
 
 bool lockstepWait(struct mLockstep* lockstep, unsigned /*mask*/) {
@@ -282,14 +283,13 @@ void detachDualLockstep() {
         for (int i = 0; i < 2; ++i) {
             if (g_rt.slots[i].core && g_rt.slots[i].core->platform(g_rt.slots[i].core) == mPLATFORM_GBA) {
                 auto* gba = static_cast<struct GBA*>(g_rt.slots[i].core->board);
-                if (gba) GBASIOSetDriver(&gba->sio, nullptr);
+                if (gba) GBASIOSetDriver(&gba->sio, nullptr, SIO_MULTI);
             }
             if (g_lockstep.nodeAttached[i]) {
                 GBASIOLockstepDetachNode(&g_lockstep.gba, &g_lockstep.gbaNodes[i]);
                 g_lockstep.nodeAttached[i] = false;
             }
         }
-        GBASIOLockstepDeinit(&g_lockstep.gba);
     } else {
         for (int i = 0; i < 2; ++i) {
             if (g_rt.slots[i].core && g_rt.slots[i].core->platform(g_rt.slots[i].core) == mPLATFORM_GB) {
@@ -301,7 +301,6 @@ void detachDualLockstep() {
                 g_lockstep.nodeAttached[i] = false;
             }
         }
-        GBSIOLockstepDeinit(&g_lockstep.gb);
     }
     g_lockstep.active = false;
     LOGI("Dual-screen lockstep detached");
@@ -334,7 +333,7 @@ void attachDualLockstep() {
             GBASIOLockstepAttachNode(&g_lockstep.gba, &g_lockstep.gbaNodes[i]);
             g_lockstep.nodeAttached[i] = true;
             auto* gba = static_cast<struct GBA*>(g_rt.slots[i].core->board);
-            if (gba) GBASIOSetDriver(&gba->sio, &g_lockstep.gbaNodes[i].d);
+            if (gba) GBASIOSetDriver(&gba->sio, &g_lockstep.gbaNodes[i].d, SIO_MULTI);
         }
         g_lockstep.active = true;
         LOGI("GBA Lockstep link-cable attached for 2 instances");
