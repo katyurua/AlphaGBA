@@ -65,8 +65,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
       if (imported.isNotEmpty) {
         await _refresh();
         if (!mounted) return;
-        showAppNotice(context, l10n.romImported(imported.length));
       }
+      showAppNotice(context, l10n.romImported(imported.length));
     } catch (_) {
       if (!mounted) return;
       showAppNotice(context, l10n.romImportFailed);

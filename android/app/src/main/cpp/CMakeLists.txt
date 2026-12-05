@@ -89,6 +89,12 @@ set(ENABLE_TEST OFF CACHE BOOL "" FORCE)
 set(ENABLE_WERROR OFF CACHE BOOL "" FORCE)
 add_subdirectory("${LIBARCHIVE_DIR}" libarchive_build EXCLUDE_FROM_ALL)
 
+if(TARGET archive_static)
+    target_include_directories(archive_static PRIVATE "${XZ_DIR}/src/liblzma/api")
+    target_compile_definitions(archive_static PRIVATE HAVE_LIBLZMA=1 HAVE_LZMA_H=1)
+    target_link_libraries(archive_static PRIVATE liblzma)
+endif()
+
 add_library(alphagba_native SHARED
     alphagba_core.cpp
 )
