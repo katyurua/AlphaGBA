@@ -12,14 +12,15 @@ import io.flutter.view.TextureRegistry
 class MainActivity : FlutterActivity() {
     companion object {
         init {
-            // mGBA is linked statically into libalphagba_native.so; there is no
-            // separate libmgba.so in the APK. Loading a missing library here
-            // throws UnsatisfiedLinkError before Flutter starts.
+            // mGBA is linked statically/bundled with libalphagba_native.so;
+            // loading a missing standalone library throws UnsatisfiedLinkError.
             System.loadLibrary("alphagba_native")
         }
     }
 
     private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
+    private var textureWidth = 240
+    private var textureHeight = 160
     private var metricsSink: EventChannel.EventSink? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var metricsRunnable: Runnable? = null
@@ -56,14 +57,14 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "createTexture" -> {
-                        val width = call.argument<Int>("width") ?: 240
-                        val height = call.argument<Int>("height") ?: 160
+                        textureWidth = call.argument<Int>("width") ?: 240
+                        textureHeight = call.argument<Int>("height") ?: 160
                         surfaceProducer?.release()
                         val producer = flutterEngine.renderer.createSurfaceProducer()
-                        producer.setSize(width, height)
+                        producer.setSize(textureWidth, textureHeight)
                         producer.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
                             override fun onSurfaceAvailable() {
-                                nativeSetSurface(producer.surface, width, height)
+                                nativeSetSurface(producer.surface, textureWidth, textureHeight)
                             }
 
                             override fun onSurfaceCleanup() {
@@ -71,15 +72,15 @@ class MainActivity : FlutterActivity() {
                             }
                         })
                         surfaceProducer = producer
-                        nativeSetSurface(producer.surface, width, height)
+                        nativeSetSurface(producer.surface, textureWidth, textureHeight)
                         result.success(producer.id())
                     }
                     "resizeTexture" -> {
-                        val width = call.argument<Int>("width") ?: 240
-                        val height = call.argument<Int>("height") ?: 160
+                        textureWidth = call.argument<Int>("width") ?: 240
+                        textureHeight = call.argument<Int>("height") ?: 160
                         surfaceProducer?.let { producer ->
-                            producer.setSize(width, height)
-                            nativeSetSurface(producer.surface, width, height)
+                            producer.setSize(textureWidth, textureHeight)
+                            nativeSetSurface(producer.surface, textureWidth, textureHeight)
                         }
                         result.success(null)
                     }

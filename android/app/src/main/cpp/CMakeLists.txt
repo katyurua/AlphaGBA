@@ -4,7 +4,7 @@ project(alphagba_native LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# mGBA 核心编译选项：仅构建 libmgba.so 动态库，关闭桌面端与冗余依赖以极致精简体积与提升性能
+# mGBA 核心编译选项：仅构建 libmgba 动态库，关闭桌面端与冗余依赖以极致精简体积与提升性能
 set(BUILD_SHARED ON CACHE BOOL "" FORCE)
 set(BUILD_STATIC OFF CACHE BOOL "" FORCE)
 set(BUILD_QT OFF CACHE BOOL "" FORCE)
@@ -39,8 +39,6 @@ if(NOT EXISTS "${MGBA_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "mGBA source not found at ${MGBA_DIR}. Run scripts/fetch_mgba.sh or let CI clone mgba-emu/mgba.")
 endif()
 
-# 将 mGBA 静态链接进 libalphagba_native.so，APK 中不再需要独立的 libmgba.so。
-# 注意：Java 侧只允许 System.loadLibrary("alphagba_native")，不要再加载 "mgba"。
 set(LIBMGBA_ONLY ON)
 add_subdirectory("${MGBA_DIR}" mgba_build EXCLUDE_FROM_ALL)
 
@@ -63,6 +61,8 @@ target_link_libraries(alphagba_native PRIVATE
     mgba
     android
     aaudio
+    EGL
+    GLESv2
     log
     z
 )
