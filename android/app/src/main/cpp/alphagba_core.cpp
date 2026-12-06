@@ -395,6 +395,7 @@ bool lockstepWait(struct mLockstep* lockstep, unsigned mask) {
              mask,
              lockstep ? lockstep->transferActive : -1,
              static_cast<unsigned long long>(startSeq));
+        return false;
     }
     return !g_lockstep.aborted.load(std::memory_order_acquire);
 }
@@ -409,7 +410,7 @@ void lockstepAddCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
         while (bothSlotsActive() &&
                g_lockstep.waitingCount == 0 &&
-               (g_lockstep.totalCycles[id] - g_lockstep.totalCycles[other]) > 16384 &&
+               (g_lockstep.totalCycles[id] - g_lockstep.totalCycles[other]) > 140000 &&
                std::chrono::steady_clock::now() < deadline) {
             g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(1));
         }
@@ -435,7 +436,7 @@ int32_t lockstepUseCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
         while (bothSlotsActive() &&
                g_lockstep.waitingCount == 0 &&
-               (g_lockstep.totalCycles[id] - g_lockstep.totalCycles[other]) > 16384 &&
+               (g_lockstep.totalCycles[id] - g_lockstep.totalCycles[other]) > 140000 &&
                std::chrono::steady_clock::now() < deadline) {
             g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(1));
         }
