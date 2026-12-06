@@ -4,12 +4,13 @@ import 'package:alphagba/core/services/debug_log_service.dart';
 void main() {
   test('debug log ring buffer keeps only the newest entries', () {
     final service = DebugLogService();
-    for (var i = 0; i < 810; i++) {
+    const total = DebugLogService.maxEntries + 10;
+    for (var i = 0; i < total; i++) {
       service.info('entry $i', source: 'Test');
     }
     expect(service.entries.length, DebugLogService.maxEntries);
     expect(service.entries.first.message, 'entry 10');
-    expect(service.entries.last.message, 'entry 809');
+    expect(service.entries.last.message, 'entry ${total - 1}');
   });
 
   test('collects native and Flutter logs sorted by time', () async {
