@@ -475,7 +475,6 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
                 nextCnt &= ~0x0008u;
             }
             io[0x128 >> 1] = nextCnt;
-            gba->sio.siocnt = nextCnt;
             node->lastObservedSiocnt = nextCnt;
             if (nextCnt & 0x4000u) {
                 raiseIrq = true;
@@ -516,7 +515,6 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
             nextCnt |= 0x0004u; // SI=1 (Slave)
             nextCnt |= 0x0008u; // SD=1
             io[0x128 >> 1] = nextCnt;
-            gba->sio.siocnt = nextCnt;
             node->lastObservedSiocnt = nextCnt;
             if (nextCnt & 0x4000u) {
                 raiseIrq = true;
@@ -544,7 +542,6 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
                 nextCnt &= ~0x0008u;
             }
             io[0x128 >> 1] = nextCnt;
-            gba->sio.siocnt = nextCnt;
             node->lastObservedSiocnt = nextCnt;
         }
     }
@@ -710,7 +707,7 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
                 qSize = g_lockstep.broker.slaveQueue.size();
                 xferNum = ++g_lockstep.broker.xferCount;
             }
-            static constexpr int32_t kBaudCycles[4] = {63427, 16241, 10998, 5755};
+            static constexpr int32_t kBaudCycles[4] = {27962, 7000, 4660, 1800};
             const int32_t xferCycles = kBaudCycles[value & 3u];
             node->transferPending = true;
             if (node->eventScheduled) {
