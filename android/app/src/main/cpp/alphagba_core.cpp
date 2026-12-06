@@ -326,6 +326,8 @@ struct LinkBroker {
     std::condition_variable cv;
     bool active = false;
     bool masterWaiting = false;
+    bool masterTransferInFlight = false;
+    uint32_t finishCycle0 = 0;
     bool connected[2] = {false, false};
     bool irqEnabled[2] = {false, false};
     uint16_t txWord[2] = {0xFFFF, 0xFFFF};
@@ -364,6 +366,8 @@ struct LockstepCoordinator {
     bool isGba = true;
     bool active = false;
     std::atomic<bool> aborted{false};
+    uint32_t stepStart[2] = {0, 0};
+    int activeStepSlot = -1;
 
     // GB/GBC 兼容保留
     std::mutex mutex;
@@ -377,6 +381,22 @@ struct LockstepCoordinator {
 };
 
 LockstepCoordinator g_lockstep;
+
+int32_t currentSkewCycles() {
+    int64_t skew = g_lockstep.cycleSkew;
+    if (g_lockstep.activeStepSlot == 0 && g_rt.slots[0].core) {
+        auto* gba0 = static_cast<struct GBA*>(g_rt.slots[0].core->board);
+        if (gba0) {
+            skew += static_cast<int32_t>(mTimingCurrentTime(&gba0->timing) - g_lockstep.stepStart[0]);
+        }
+    } else if (g_lockstep.activeStepSlot == 1 && g_rt.slots[1].core) {
+        auto* gba1 = static_cast<struct GBA*>(g_rt.slots[1].core->board);
+        if (gba1) {
+            skew -= static_cast<int32_t>(mTimingCurrentTime(&gba1->timing) - g_lockstep.stepStart[1]);
+        }
+    }
+    return static_cast<int32_t>(skew);
+}
 
 template <typename Arg2, typename Arg3>
 void callRaiseIrq(void (*fn)(struct GBA*, Arg2, Arg3), struct GBA* gba, uint32_t bit) {
@@ -445,6 +465,9 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
         if (node->transferPending) {
             // 本端作为 Master 发起的传输完成：在传输结束时刻采样双方最新的 REG_SIOMLT_SEND (0x12A)
             node->transferPending = false;
+            if (idx == 0) {
+                g_lockstep.broker.masterTransferInFlight = false;
+            }
             g_lockstep.broker.txWord[idx] = sendReg;
             p0 = g_lockstep.broker.connected[0] ? g_lockstep.broker.txWord[0] : 0xFFFF;
             p1 = g_lockstep.broker.connected[1] ? g_lockstep.broker.txWord[1] : 0xFFFF;
@@ -563,11 +586,31 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
         callRaiseIrq(&GBARaiseIRQ, gba, static_cast<uint32_t>(GBA_IRQ_SIO));
     }
 
-    // 定期在本端自己的 mTiming 上轮询中间人（与单线程周期交错配合，256周期≈15微秒内响应）
-    if (g_lockstep.broker.connected[idx]) {
-        node->eventScheduled = true;
-        const int32_t pollCycles = (idx == 1 && g_lockstep.broker.irqEnabled[1]) ? 64 : 512;
-        mTimingSchedule(timing, &node->event, pollCycles);
+    // 事件驱动同步：空闲时不轮询；仅在从端尚有待投递包或主端传输进行中时按精确周期预约下一次事件
+    if (idx == 1 && g_lockstep.broker.connected[1] && g_lockstep.broker.connected[0]) {
+        bool needSchedule = false;
+        int32_t nextDelay = 4;
+        {
+            std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+            if (!g_lockstep.broker.slaveQueue.empty()) {
+                needSchedule = true;
+                nextDelay = 1;
+            } else if (g_lockstep.broker.masterTransferInFlight && g_rt.slots[0].core) {
+                auto* gba0 = static_cast<struct GBA*>(g_rt.slots[0].core->board);
+                if (gba0) {
+                    const int32_t rem0 = static_cast<int32_t>(
+                        g_lockstep.broker.finishCycle0 - mTimingCurrentTime(&gba0->timing));
+                    nextDelay = rem0 + currentSkewCycles();
+                    if (nextDelay < 4) nextDelay = 4;
+                    io[0x128 >> 1] |= 0x0080u; // 标记从端 BUSY=1
+                    needSchedule = true;
+                }
+            }
+        }
+        if (needSchedule && !node->eventScheduled) {
+            node->eventScheduled = true;
+            mTimingSchedule(timing, &node->event, nextDelay);
+        }
     }
 }
 
@@ -618,6 +661,20 @@ bool middlemanLoad(struct GBASIODriver* driver) {
         node->lastObservedSiocnt = siocnt;
         node->lastObservedRcnt = rcnt;
         node->lastObservedIe = ie;
+        if (both) {
+            for (int s = 0; s < 2; ++s) {
+                if (g_rt.slots[s].core) {
+                    auto* g = static_cast<struct GBA*>(g_rt.slots[s].core->board);
+                    if (g) {
+                        uint16_t cnt = g->memory.io[0x128 >> 1];
+                        cnt = (cnt & ~0x0030u) | static_cast<uint16_t>((s & 3) << 4);
+                        if (s > 0) cnt |= 0x0004u; else cnt &= ~0x0004u;
+                        cnt |= 0x0008u; // SD=1
+                        g->memory.io[0x128 >> 1] = cnt;
+                    }
+                }
+            }
+        }
         if (node->eventScheduled) {
             mTimingDeschedule(&driver->p->p->timing, &node->event);
         }
@@ -707,7 +764,7 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
                 qSize = g_lockstep.broker.slaveQueue.size();
                 xferNum = ++g_lockstep.broker.xferCount;
             }
-            static constexpr int32_t kBaudCycles[4] = {27962, 7000, 4660, 1800};
+            static constexpr int32_t kBaudCycles[4] = {63427, 16241, 10998, 5755};
             const int32_t xferCycles = kBaudCycles[value & 3u];
             node->transferPending = true;
             if (node->eventScheduled) {
@@ -715,6 +772,22 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
             }
             node->eventScheduled = true;
             mTimingSchedule(&gba->timing, &node->event, xferCycles);
+            if (idx == 0) {
+                std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+                g_lockstep.broker.masterTransferInFlight = true;
+                g_lockstep.broker.finishCycle0 = mTimingCurrentTime(&gba->timing) + static_cast<uint32_t>(xferCycles);
+                if (g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1] && g_rt.slots[1].core) {
+                    auto* gba1 = static_cast<struct GBA*>(g_rt.slots[1].core->board);
+                    auto& node1 = g_lockstep.gbaNodes[1];
+                    if (gba1 && !node1.eventScheduled) {
+                        gba1->memory.io[0x128 >> 1] |= 0x0080u;
+                        int32_t delay1 = xferCycles + currentSkewCycles();
+                        if (delay1 < 1) delay1 = 1;
+                        node1.eventScheduled = true;
+                        mTimingSchedule(&gba1->timing, &node1.event, delay1);
+                    }
+                }
+            }
         }
 
         uint16_t out = value;
@@ -924,6 +997,10 @@ void detachDualLockstep() {
             std::lock_guard<std::mutex> lock(g_lockstep.mutex);
             g_lockstep.broker.active = false;
             g_lockstep.broker.masterWaiting = false;
+            g_lockstep.broker.masterTransferInFlight = false;
+            g_lockstep.broker.finishCycle0 = 0;
+            g_lockstep.cycleSkew = 0;
+            g_lockstep.activeStepSlot = -1;
             g_lockstep.broker.connected[0] = false;
             g_lockstep.broker.connected[1] = false;
             g_lockstep.broker.irqEnabled[0] = false;
@@ -981,6 +1058,10 @@ void attachDualLockstep() {
             std::lock_guard<std::mutex> lock(g_lockstep.mutex);
             g_lockstep.broker.active = true;
             g_lockstep.broker.masterWaiting = false;
+            g_lockstep.broker.masterTransferInFlight = false;
+            g_lockstep.broker.finishCycle0 = 0;
+            g_lockstep.cycleSkew = 0;
+            g_lockstep.activeStepSlot = -1;
             g_lockstep.broker.connected[0] = false;
             g_lockstep.broker.connected[1] = false;
             g_lockstep.broker.irqEnabled[0] = false;
@@ -1386,7 +1467,7 @@ void logSlotHeartbeat(CoreSlot* slot, double fps, double spd, uint64_t totalFram
     }
 }
 
-void runInterleavedGbaStep(CoreSlot* s0, CoreSlot* s1, bool drawToWindow, int steps, uint64_t& posted0, uint64_t& posted1, int& fail0, int& fail1, int64_t& cycleSkew) {
+void runInterleavedGbaStep(CoreSlot* s0, CoreSlot* s1, bool drawToWindow, int steps, uint64_t& posted0, uint64_t& posted1, int& fail0, int& fail1) {
     struct mCore* c0 = s0->core;
     struct mCore* c1 = s1->core;
     auto* gba0 = static_cast<struct GBA*>(c0->board);
@@ -1440,16 +1521,22 @@ void runInterleavedGbaStep(CoreSlot* s0, CoreSlot* s1, bool drawToWindow, int st
         const bool need0 = (c0->frameCounter(c0) == fc0) && ((mTimingCurrentTime(&gba0->timing) - start0) < kMaxFrameCycles);
         const bool need1 = (c1->frameCounter(c1) == fc1) && ((mTimingCurrentTime(&gba1->timing) - start1) < kMaxFrameCycles);
         if (!need0 && !need1) break;
-        if (need0 && (!need1 || cycleSkew <= 0)) {
+        if (need0 && (!need1 || g_lockstep.cycleSkew <= 0)) {
             const uint32_t before = mTimingCurrentTime(&gba0->timing);
+            g_lockstep.stepStart[0] = before;
+            g_lockstep.activeStepSlot = 0;
             c0->runLoop(c0);
+            g_lockstep.activeStepSlot = -1;
             const uint32_t after = mTimingCurrentTime(&gba0->timing);
-            cycleSkew += static_cast<int32_t>(after - before);
+            g_lockstep.cycleSkew += static_cast<int32_t>(after - before);
         } else {
             const uint32_t before = mTimingCurrentTime(&gba1->timing);
+            g_lockstep.stepStart[1] = before;
+            g_lockstep.activeStepSlot = 1;
             c1->runLoop(c1);
+            g_lockstep.activeStepSlot = -1;
             const uint32_t after = mTimingCurrentTime(&gba1->timing);
-            cycleSkew -= static_cast<int32_t>(after - before);
+            g_lockstep.cycleSkew -= static_cast<int32_t>(after - before);
         }
     }
 
@@ -1546,7 +1633,7 @@ void emulationLoop(CoreSlot* slot) {
                     break;
                 }
                 const bool draw = (s == steps - 1);
-                runInterleavedGbaStep(slot, s1, draw, steps, postedFrames, postedFrames1, windowLockFailCount, windowLockFailCount1, cycleSkew);
+                runInterleavedGbaStep(slot, s1, draw, steps, postedFrames, postedFrames1, windowLockFailCount, windowLockFailCount1);
                 ++emulatedFramesInWindow;
                 ++totalFrames;
                 slot->frameCounter.fetch_add(1, std::memory_order_relaxed);
