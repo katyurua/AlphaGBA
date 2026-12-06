@@ -323,12 +323,15 @@ struct LinkPacket {
 
 struct LinkBroker {
     std::mutex mutex;
+    std::condition_variable cv;
     bool active = false;
     bool connected[2] = {false, false};
+    bool irqEnabled[2] = {false, false};
     uint16_t txWord[2] = {0xFFFF, 0xFFFF};
     uint16_t lastPacket[2] = {0xFFFF, 0xFFFF};
     std::deque<LinkPacket> slaveQueue;
     uint64_t packetSeq = 0;
+    uint64_t slaveAckSeq = 0;
     uint64_t xferCount = 0;
     uint64_t masterDoneCount = 0;
     uint64_t slaveDeliverCount = 0;
@@ -345,6 +348,7 @@ struct MiddlemanNode {
     struct mTimingEvent event{};
     int slotIndex = 0;
     uint64_t lastSeenSeq = 0;
+    uint64_t pendingAckSeq = 0;
     bool eventScheduled = false;
     bool transferPending = false;
     uint16_t lastObservedRcnt = 0xFFFF;
@@ -427,8 +431,14 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
 
     {
         std::lock_guard<std::mutex> lock(g_lockstep.mutex);
-        // 关键：每次轮询同步本端最新的 REG_SIOMLT_SEND (0x12A) 到中间人，确保从端回传数据不丢失
+        // 关键：每次轮询同步本端最新的 REG_SIOMLT_SEND (0x12A) 与 IRQ 使能状态到中间人
         g_lockstep.broker.txWord[idx] = sendReg;
+        g_lockstep.broker.irqEnabled[idx] = (siocnt & 0x4000u) != 0;
+        if (idx == 1 && node->pendingAckSeq > g_lockstep.broker.slaveAckSeq) {
+            // 上一轮投递给 Slot 1 的包已完整经历 512 周期的 SIO IRQ 处理，此时 0x12A 已是最新回传字
+            g_lockstep.broker.slaveAckSeq = node->pendingAckSeq;
+            g_lockstep.broker.cv.notify_all();
+        }
         bothConnected = g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1];
 
         if (node->transferPending) {
@@ -467,6 +477,7 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
             const LinkPacket pkt = g_lockstep.broker.slaveQueue.front();
             g_lockstep.broker.slaveQueue.pop_front();
             node->lastSeenSeq = pkt.seq;
+            node->pendingAckSeq = pkt.seq;
             deliverSeq = pkt.seq;
             p0 = pkt.p0;
             p1 = pkt.p1;
@@ -531,7 +542,7 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
     // 定期在本端自己的 mTiming 上轮询中间人（完全不跨线程访问对方）
     if (g_lockstep.broker.connected[idx]) {
         node->eventScheduled = true;
-        mTimingSchedule(timing, &node->event, 1024);
+        mTimingSchedule(timing, &node->event, 512);
     }
 }
 
@@ -599,7 +610,9 @@ bool middlemanUnload(struct GBASIODriver* driver) {
     {
         std::lock_guard<std::mutex> lock(g_lockstep.mutex);
         g_lockstep.broker.connected[idx] = false;
+        g_lockstep.broker.irqEnabled[idx] = false;
         g_lockstep.broker.txWord[idx] = 0xFFFF;
+        g_lockstep.broker.cv.notify_all();
     }
     node->transferPending = false;
     if (node->eventScheduled && driver->p && driver->p->p) {
@@ -661,7 +674,24 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
 
         if (startBit) {
             {
-                std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+                std::unique_lock<std::mutex> lock(g_lockstep.mutex);
+                if (idx == 0 &&
+                    g_lockstep.broker.connected[1] &&
+                    g_lockstep.broker.irqEnabled[1] &&
+                    g_lockstep.broker.packetSeq > g_lockstep.broker.slaveAckSeq &&
+                    g_rt.slots[1].running.load(std::memory_order_acquire) &&
+                    !g_rt.slots[1].paused.load(std::memory_order_acquire)) {
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(12);
+                    g_lockstep.broker.cv.wait_until(lock, deadline, [] {
+                        return !g_lockstep.broker.active ||
+                               !g_lockstep.broker.connected[1] ||
+                               !g_lockstep.broker.irqEnabled[1] ||
+                               g_lockstep.aborted.load(std::memory_order_acquire) ||
+                               !g_rt.slots[1].running.load(std::memory_order_acquire) ||
+                               g_rt.slots[1].paused.load(std::memory_order_acquire) ||
+                               g_lockstep.broker.slaveAckSeq >= g_lockstep.broker.packetSeq;
+                    });
+                }
                 g_lockstep.broker.txWord[idx] = gba->memory.io[0x12A >> 1];
                 p0 = g_lockstep.broker.connected[0] ? g_lockstep.broker.txWord[0] : 0xFFFF;
                 p1 = g_lockstep.broker.connected[1] ? g_lockstep.broker.txWord[1] : 0xFFFF;
@@ -676,6 +706,9 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
                         ++g_lockstep.broker.queueDropCount;
                         didDrop = true;
                     }
+                    g_lockstep.broker.cv.notify_all();
+                } else {
+                    g_lockstep.broker.slaveAckSeq = seq;
                 }
                 qSize = g_lockstep.broker.slaveQueue.size();
                 xferNum = ++g_lockstep.broker.xferCount;
@@ -711,9 +744,12 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
 
         if (startBit) {
             static std::atomic<int> nzXferLogs{0};
+            static std::atomic<int> dataXferLogs{0};
             const bool nz = (p0 != 0 && p0 != 0xFFFF) || (p1 != 0 && p1 != 0xFFFF);
+            const bool isGameData = nz && (p0 != 0xB9A0u || p1 != 0xB9A0u);
             if (xferNum <= 25 || (xferNum % 500) == 0 ||
-                (nz && nzXferLogs.fetch_add(1, std::memory_order_relaxed) < 30)) {
+                (nz && nzXferLogs.fetch_add(1, std::memory_order_relaxed) < 15) ||
+                (isGameData && dataXferLogs.fetch_add(1, std::memory_order_relaxed) < 40)) {
                 LOGI("Middleman xfer#%llu by Slot %d: P1=0x%04X P2=0x%04X (conn=%d,%d q=%zu SIOCNT=0x%04X->0x%04X baud=%u irqEn=%d IE=0x%04X IME=%u)",
                      static_cast<unsigned long long>(xferNum),
                      idx,
@@ -888,6 +924,9 @@ void detachDualLockstep() {
             g_lockstep.broker.active = false;
             g_lockstep.broker.connected[0] = false;
             g_lockstep.broker.connected[1] = false;
+            g_lockstep.broker.irqEnabled[0] = false;
+            g_lockstep.broker.irqEnabled[1] = false;
+            g_lockstep.broker.cv.notify_all();
         }
         for (int i = 0; i < 2; ++i) {
             if (g_rt.slots[i].core && g_rt.slots[i].core->platform(g_rt.slots[i].core) == mPLATFORM_GBA) {
@@ -941,12 +980,15 @@ void attachDualLockstep() {
             g_lockstep.broker.active = true;
             g_lockstep.broker.connected[0] = false;
             g_lockstep.broker.connected[1] = false;
+            g_lockstep.broker.irqEnabled[0] = false;
+            g_lockstep.broker.irqEnabled[1] = false;
             g_lockstep.broker.txWord[0] = 0xFFFF;
             g_lockstep.broker.txWord[1] = 0xFFFF;
             g_lockstep.broker.lastPacket[0] = 0xFFFF;
             g_lockstep.broker.lastPacket[1] = 0xFFFF;
             g_lockstep.broker.slaveQueue.clear();
             g_lockstep.broker.packetSeq = 0;
+            g_lockstep.broker.slaveAckSeq = 0;
             g_lockstep.broker.xferCount = 0;
             g_lockstep.broker.masterDoneCount = 0;
             g_lockstep.broker.slaveDeliverCount = 0;
@@ -1767,6 +1809,7 @@ Java_com_alphagba_emu_MainActivity_nativePause(JNIEnv* /*env*/, jobject /*thiz*/
     g_rt.slots[0].paused.store(true, std::memory_order_release);
     g_rt.slots[1].paused.store(true, std::memory_order_release);
     g_lockstep.cv.notify_all();
+    g_lockstep.broker.cv.notify_all();
 }
 
 extern "C" JNIEXPORT void JNICALL
