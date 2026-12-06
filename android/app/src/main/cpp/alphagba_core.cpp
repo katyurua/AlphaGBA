@@ -443,10 +443,24 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
         bothConnected = g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1];
 
         if (node->transferPending) {
-            // 本端作为 Master 发起的传输完成
+            // 本端作为 Master 发起的传输完成：在传输结束时刻采样双方最新的 REG_SIOMLT_SEND (0x12A)
             node->transferPending = false;
-            p0 = g_lockstep.broker.lastPacket[0];
-            p1 = g_lockstep.broker.lastPacket[1];
+            g_lockstep.broker.txWord[idx] = sendReg;
+            p0 = g_lockstep.broker.connected[0] ? g_lockstep.broker.txWord[0] : 0xFFFF;
+            p1 = g_lockstep.broker.connected[1] ? g_lockstep.broker.txWord[1] : 0xFFFF;
+            g_lockstep.broker.lastPacket[0] = p0;
+            g_lockstep.broker.lastPacket[1] = p1;
+            const uint64_t seq = ++g_lockstep.broker.packetSeq;
+            if (bothConnected) {
+                g_lockstep.broker.slaveQueue.push_back(LinkPacket{p0, p1, seq});
+                if (g_lockstep.broker.slaveQueue.size() > 32) {
+                    g_lockstep.broker.slaveQueue.pop_front();
+                    ++g_lockstep.broker.queueDropCount;
+                }
+            } else {
+                g_lockstep.broker.slaveAckSeq = seq;
+            }
+            node->lastSeenSeq = seq;
             io[0x120 >> 1] = p0;
             io[0x122 >> 1] = p1;
             io[0x124 >> 1] = 0xFFFF;
@@ -540,10 +554,10 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
         callRaiseIrq(&GBARaiseIRQ, gba, static_cast<uint32_t>(GBA_IRQ_SIO));
     }
 
-    // 定期在本端自己的 mTiming 上轮询中间人（完全不跨线程访问对方）
+    // 定期在本端自己的 mTiming 上轮询中间人（与单线程周期交错配合，256周期≈15微秒内响应）
     if (g_lockstep.broker.connected[idx]) {
         node->eventScheduled = true;
-        mTimingSchedule(timing, &node->event, 512);
+        mTimingSchedule(timing, &node->event, 256);
     }
 }
 
@@ -676,61 +690,21 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
 
         if (startBit) {
             {
-                std::unique_lock<std::mutex> lock(g_lockstep.mutex);
-                if (idx == 0 &&
-                    g_lockstep.broker.connected[1] &&
-                    g_lockstep.broker.irqEnabled[1] &&
-                    g_lockstep.broker.packetSeq > g_lockstep.broker.slaveAckSeq &&
-                    g_rt.slots[1].running.load(std::memory_order_acquire) &&
-                    !g_rt.slots[1].paused.load(std::memory_order_acquire)) {
-                    g_lockstep.broker.masterWaiting = true;
-                    g_lockstep.broker.cv.notify_all();
-                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
-                    const bool ok = g_lockstep.broker.cv.wait_until(lock, deadline, [] {
-                        return !g_lockstep.broker.active ||
-                               !g_lockstep.broker.connected[1] ||
-                               !g_lockstep.broker.irqEnabled[1] ||
-                               g_lockstep.aborted.load(std::memory_order_acquire) ||
-                               !g_rt.slots[1].running.load(std::memory_order_acquire) ||
-                               g_rt.slots[1].paused.load(std::memory_order_acquire) ||
-                               g_lockstep.broker.slaveAckSeq >= g_lockstep.broker.packetSeq;
-                    });
-                    g_lockstep.broker.masterWaiting = false;
-                    static std::atomic<int> waitTimeoutLogs{0};
-                    if (!ok && waitTimeoutLogs.fetch_add(1, std::memory_order_relaxed) < 20) {
-                        LOGW("Middleman Slot 0 wait_until(25ms) timed out: packetSeq=%llu slaveAckSeq=%llu",
-                             static_cast<unsigned long long>(g_lockstep.broker.packetSeq),
-                             static_cast<unsigned long long>(g_lockstep.broker.slaveAckSeq));
-                    }
-                }
+                std::lock_guard<std::mutex> lock(g_lockstep.mutex);
                 g_lockstep.broker.txWord[idx] = gba->memory.io[0x12A >> 1];
                 p0 = g_lockstep.broker.connected[0] ? g_lockstep.broker.txWord[0] : 0xFFFF;
                 p1 = g_lockstep.broker.connected[1] ? g_lockstep.broker.txWord[1] : 0xFFFF;
-                g_lockstep.broker.lastPacket[0] = p0;
-                g_lockstep.broker.lastPacket[1] = p1;
-                const uint64_t seq = ++g_lockstep.broker.packetSeq;
-                if (g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1]) {
-                    g_lockstep.broker.slaveQueue.push_back(LinkPacket{p0, p1, seq});
-                    if (g_lockstep.broker.slaveQueue.size() > 32) {
-                        droppedSeq = g_lockstep.broker.slaveQueue.front().seq;
-                        g_lockstep.broker.slaveQueue.pop_front();
-                        ++g_lockstep.broker.queueDropCount;
-                        didDrop = true;
-                    }
-                    g_lockstep.broker.cv.notify_all();
-                } else {
-                    g_lockstep.broker.slaveAckSeq = seq;
-                }
                 qSize = g_lockstep.broker.slaveQueue.size();
                 xferNum = ++g_lockstep.broker.xferCount;
-                node->lastSeenSeq = seq;
             }
+            static constexpr int32_t kBaudCycles[4] = {27962, 7000, 4660, 1800};
+            const int32_t xferCycles = kBaudCycles[value & 3u];
             node->transferPending = true;
             if (node->eventScheduled) {
                 mTimingDeschedule(&gba->timing, &node->event);
             }
             node->eventScheduled = true;
-            mTimingSchedule(&gba->timing, &node->event, 1800);
+            mTimingSchedule(&gba->timing, &node->event, xferCycles);
         }
 
         uint16_t out = value;
@@ -1280,6 +1254,225 @@ inline void fillOpaqueAlphaRow(uint32_t* row, int32_t width) {
     }
 }
 
+void runSingleStepWindowed(CoreSlot* slot, bool drawToWindow, uint64_t& postedFrames, int& windowLockFailCount, int steps) {
+    bool posted = false;
+    if (drawToWindow) {
+        std::lock_guard<std::mutex> wlock(slot->windowMutex);
+        if (slot->window) {
+            ANativeWindow_Buffer buf{};
+            if (ANativeWindow_lock(slot->window, &buf, nullptr) == 0) {
+                slot->core->setVideoBuffer(
+                    slot->core,
+                    static_cast<color_t*>(buf.bits),
+                    static_cast<size_t>(buf.stride));
+                slot->core->runFrame(slot->core);
+                auto* pixels = static_cast<uint32_t*>(buf.bits);
+                const int32_t maxH = buf.height < static_cast<int32_t>(slot->videoHeight)
+                    ? buf.height
+                    : static_cast<int32_t>(slot->videoHeight);
+                const int32_t maxW = buf.width < static_cast<int32_t>(slot->videoWidth)
+                    ? buf.width
+                    : static_cast<int32_t>(slot->videoWidth);
+                for (int32_t y = 0; y < maxH; ++y) {
+                    fillOpaqueAlphaRow(pixels + y * buf.stride, maxW);
+                }
+                const int thumbSlot = slot->pendingThumbSlot.exchange(0, std::memory_order_relaxed);
+                if (thumbSlot > 0 && !slot->saveDir.empty() && !slot->romBase.empty()) {
+                    const std::string thumbPath = slot->saveDir + "/" + slot->romBase + ".ss" + std::to_string(thumbSlot) + ".bmp";
+                    writeBmpThumbnail(thumbPath, pixels, maxW, maxH, buf.stride);
+                }
+                if (slot->paused.load(std::memory_order_relaxed)) {
+                    slot->lastFrame.resize(static_cast<size_t>(maxW) * maxH);
+                    for (int32_t y = 0; y < maxH; ++y) {
+                        std::memcpy(slot->lastFrame.data() + y * maxW, pixels + y * buf.stride, static_cast<size_t>(maxW) * 4);
+                    }
+                }
+                ANativeWindow_unlockAndPost(slot->window);
+                posted = true;
+                ++postedFrames;
+            } else {
+                ++windowLockFailCount;
+            }
+        }
+    }
+    if (!posted) {
+        if (slot->scratchBuffer.size() < static_cast<size_t>(slot->videoWidth) * slot->videoHeight) {
+            slot->scratchBuffer.resize(static_cast<size_t>(slot->videoWidth) * slot->videoHeight);
+        }
+        slot->core->setVideoBuffer(slot->core, slot->scratchBuffer.data(), slot->videoWidth);
+        slot->core->runFrame(slot->core);
+    }
+    pumpAudioSamples(*slot, slot->core, steps);
+}
+
+void logSioModeIfChanged(CoreSlot* slot) {
+    if (!slot->core || slot->core->platform(slot->core) != mPLATFORM_GBA) return;
+    auto* gba = static_cast<struct GBA*>(slot->core->board);
+    if (gba && static_cast<int>(gba->sio.mode) != slot->lastSioMode) {
+        const int prevMode = slot->lastSioMode;
+        slot->lastSioMode = static_cast<int>(gba->sio.mode);
+        const uint16_t* io = gba->memory.io;
+        LOGI("Slot %d SIO mode changed: %d -> %d (SIOCNT=0x%04X RCNT=0x%04X SEND=0x%04X IE=0x%04X IME=%u)",
+             slot->index,
+             prevMode,
+             slot->lastSioMode,
+             io[0x128 >> 1],
+             io[0x134 >> 1],
+             io[0x12A >> 1],
+             io[0x200 >> 1],
+             io[0x208 >> 1] & 1u);
+    }
+}
+
+void logSlotHeartbeat(CoreSlot* slot, double fps, double spd, uint64_t totalFrames, uint64_t postedFrames, int& windowLockFailCount) {
+    const uint16_t keys = slot->keyMask.load(std::memory_order_relaxed);
+    if (g_lockstep.active && g_lockstep.isGba && slot->core && slot->core->platform(slot->core) == mPLATFORM_GBA) {
+        auto* gba = static_cast<struct GBA*>(slot->core->board);
+        const uint16_t* io = gba->memory.io;
+        LOGD("[Heartbeat Slot %d] fps=%.1f (%.2fx) frames=%llu posted=%llu sioMode=%d SIOCNT=0x%04X RCNT=0x%04X SEND=0x%04X MULTI=[0x%04X,0x%04X] IE=0x%04X IF=0x%04X IME=%u keys=0x%04X",
+             slot->index,
+             fps,
+             spd,
+             static_cast<unsigned long long>(totalFrames),
+             static_cast<unsigned long long>(postedFrames),
+             static_cast<int>(gba->sio.mode),
+             io[0x128 >> 1],
+             io[0x134 >> 1],
+             io[0x12A >> 1],
+             io[0x120 >> 1],
+             io[0x122 >> 1],
+             io[0x200 >> 1],
+             io[0x202 >> 1],
+             io[0x208 >> 1] & 1u,
+             keys);
+        if (slot->index == 0) {
+            std::lock_guard<std::mutex> block(g_lockstep.mutex);
+            LOGD("[Broker] conn=[%d,%d] xfer=%llu seq=%llu masterDone=%llu slaveDeliver=%llu q=%zu qDrop=%llu tx=[0x%04X,0x%04X] last=[0x%04X,0x%04X]",
+                 g_lockstep.broker.connected[0] ? 1 : 0,
+                 g_lockstep.broker.connected[1] ? 1 : 0,
+                 static_cast<unsigned long long>(g_lockstep.broker.xferCount),
+                 static_cast<unsigned long long>(g_lockstep.broker.packetSeq),
+                 static_cast<unsigned long long>(g_lockstep.broker.masterDoneCount),
+                 static_cast<unsigned long long>(g_lockstep.broker.slaveDeliverCount),
+                 g_lockstep.broker.slaveQueue.size(),
+                 static_cast<unsigned long long>(g_lockstep.broker.queueDropCount),
+                 g_lockstep.broker.txWord[0],
+                 g_lockstep.broker.txWord[1],
+                 g_lockstep.broker.lastPacket[0],
+                 g_lockstep.broker.lastPacket[1]);
+        }
+    } else {
+        LOGD("[Heartbeat Slot %d] fps=%.1f (%.2fx) frames=%llu posted=%llu keys=0x%04X",
+             slot->index,
+             fps,
+             spd,
+             static_cast<unsigned long long>(totalFrames),
+             static_cast<unsigned long long>(postedFrames),
+             keys);
+    }
+    if (windowLockFailCount > 0) {
+        LOGW("Slot %d ANativeWindow_lock failed %d times in window", slot->index, windowLockFailCount);
+        windowLockFailCount = 0;
+    }
+}
+
+void runInterleavedGbaStep(CoreSlot* s0, CoreSlot* s1, bool drawToWindow, int steps, uint64_t& posted0, uint64_t& posted1, int& fail0, int& fail1, int64_t& cycleSkew) {
+    struct mCore* c0 = s0->core;
+    struct mCore* c1 = s1->core;
+    auto* gba0 = static_cast<struct GBA*>(c0->board);
+    auto* gba1 = static_cast<struct GBA*>(c1->board);
+
+    c0->setKeys(c0, s0->keyMask.load(std::memory_order_relaxed));
+    c1->setKeys(c1, s1->keyMask.load(std::memory_order_relaxed));
+    logSioModeIfChanged(s0);
+    logSioModeIfChanged(s1);
+
+    ANativeWindow_Buffer buf0{}, buf1{};
+    bool locked0 = false, locked1 = false;
+    if (drawToWindow) {
+        s0->windowMutex.lock();
+        if (s0->window && ANativeWindow_lock(s0->window, &buf0, nullptr) == 0) {
+            locked0 = true;
+            c0->setVideoBuffer(c0, static_cast<color_t*>(buf0.bits), static_cast<size_t>(buf0.stride));
+        } else {
+            if (s0->window) ++fail0;
+            s0->windowMutex.unlock();
+        }
+        s1->windowMutex.lock();
+        if (s1->window && ANativeWindow_lock(s1->window, &buf1, nullptr) == 0) {
+            locked1 = true;
+            c1->setVideoBuffer(c1, static_cast<color_t*>(buf1.bits), static_cast<size_t>(buf1.stride));
+        } else {
+            if (s1->window) ++fail1;
+            s1->windowMutex.unlock();
+        }
+    }
+    if (!locked0) {
+        if (s0->scratchBuffer.size() < static_cast<size_t>(s0->videoWidth) * s0->videoHeight) {
+            s0->scratchBuffer.resize(static_cast<size_t>(s0->videoWidth) * s0->videoHeight);
+        }
+        c0->setVideoBuffer(c0, s0->scratchBuffer.data(), s0->videoWidth);
+    }
+    if (!locked1) {
+        if (s1->scratchBuffer.size() < static_cast<size_t>(s1->videoWidth) * s1->videoHeight) {
+            s1->scratchBuffer.resize(static_cast<size_t>(s1->videoWidth) * s1->videoHeight);
+        }
+        c1->setVideoBuffer(c1, s1->scratchBuffer.data(), s1->videoWidth);
+    }
+
+    const uint32_t fc0 = c0->frameCounter(c0);
+    const uint32_t fc1 = c1->frameCounter(c1);
+    const uint32_t start0 = mTimingCurrentTime(&gba0->timing);
+    const uint32_t start1 = mTimingCurrentTime(&gba1->timing);
+    constexpr uint32_t kMaxFrameCycles = 350000u;
+
+    while (true) {
+        const bool need0 = (c0->frameCounter(c0) == fc0) && ((mTimingCurrentTime(&gba0->timing) - start0) < kMaxFrameCycles);
+        const bool need1 = (c1->frameCounter(c1) == fc1) && ((mTimingCurrentTime(&gba1->timing) - start1) < kMaxFrameCycles);
+        if (!need0 && !need1) break;
+        if (need0 && (!need1 || cycleSkew <= 0)) {
+            const uint32_t before = mTimingCurrentTime(&gba0->timing);
+            c0->runLoop(c0);
+            const uint32_t after = mTimingCurrentTime(&gba0->timing);
+            cycleSkew += static_cast<int32_t>(after - before);
+        } else {
+            const uint32_t before = mTimingCurrentTime(&gba1->timing);
+            c1->runLoop(c1);
+            const uint32_t after = mTimingCurrentTime(&gba1->timing);
+            cycleSkew -= static_cast<int32_t>(after - before);
+        }
+    }
+
+    auto finishPost = [](CoreSlot* s, ANativeWindow_Buffer& buf, uint64_t& postedFrames) {
+        auto* pixels = static_cast<uint32_t*>(buf.bits);
+        const int32_t maxH = buf.height < static_cast<int32_t>(s->videoHeight) ? buf.height : static_cast<int32_t>(s->videoHeight);
+        const int32_t maxW = buf.width < static_cast<int32_t>(s->videoWidth) ? buf.width : static_cast<int32_t>(s->videoWidth);
+        for (int32_t y = 0; y < maxH; ++y) {
+            fillOpaqueAlphaRow(pixels + y * buf.stride, maxW);
+        }
+        const int thumbSlot = s->pendingThumbSlot.exchange(0, std::memory_order_relaxed);
+        if (thumbSlot > 0 && !s->saveDir.empty() && !s->romBase.empty()) {
+            const std::string thumbPath = s->saveDir + "/" + s->romBase + ".ss" + std::to_string(thumbSlot) + ".bmp";
+            writeBmpThumbnail(thumbPath, pixels, maxW, maxH, buf.stride);
+        }
+        if (s->paused.load(std::memory_order_relaxed)) {
+            s->lastFrame.resize(static_cast<size_t>(maxW) * maxH);
+            for (int32_t y = 0; y < maxH; ++y) {
+                std::memcpy(s->lastFrame.data() + y * maxW, pixels + y * buf.stride, static_cast<size_t>(maxW) * 4);
+            }
+        }
+        ANativeWindow_unlockAndPost(s->window);
+        s->windowMutex.unlock();
+        ++postedFrames;
+    };
+
+    if (locked0) finishPost(s0, buf0, posted0);
+    if (locked1) finishPost(s1, buf1, posted1);
+
+    pumpAudioSamples(*s0, c0, steps);
+    pumpAudioSamples(*s1, c1, steps);
+}
+
 void emulationLoop(CoreSlot* slot) {
     using clock = std::chrono::steady_clock;
     auto lastStatTime = clock::now();
@@ -1287,7 +1480,10 @@ void emulationLoop(CoreSlot* slot) {
     int emulatedFramesInWindow = 0;
     uint64_t totalFrames = 0;
     uint64_t postedFrames = 0;
+    uint64_t postedFrames1 = 0;
     int windowLockFailCount = 0;
+    int windowLockFailCount1 = 0;
+    int64_t cycleSkew = 0;
     auto nextFrameTime = clock::now();
 
     LOGI("Emulation thread started for slot %d (speed=%.2fx fsMode=%d lockstep=%d)",
@@ -1296,6 +1492,14 @@ void emulationLoop(CoreSlot* slot) {
          g_rt.frameskipMode.load(std::memory_order_relaxed),
          g_lockstep.active ? 1 : 0);
     while (slot->running.load(std::memory_order_acquire)) {
+        // 单线程周期交错模式：GBA 双屏联机激活时，由 Slot 0 线程统一驱动双核按周期交错执行，Slot 1 线程休眠避让
+        if (slot->index == 1 && g_lockstep.active && g_lockstep.isGba &&
+            g_rt.slots[0].running.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            nextFrameTime = clock::now();
+            continue;
+        }
+
         if (slot->paused.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
             nextFrameTime = clock::now();
@@ -1309,7 +1513,36 @@ void emulationLoop(CoreSlot* slot) {
             steps = fsMode + 1;
         }
 
-        {
+        const bool interleavedDual =
+            (slot->index == 0) &&
+            g_lockstep.active &&
+            g_lockstep.isGba &&
+            g_rt.slots[1].running.load(std::memory_order_acquire) &&
+            !g_rt.slots[1].paused.load(std::memory_order_acquire);
+
+        if (interleavedDual) {
+            CoreSlot* s1 = &g_rt.slots[1];
+            std::lock_guard<std::mutex> lock0(slot->coreMutex);
+            std::lock_guard<std::mutex> lock1(s1->coreMutex);
+            if (!slot->core || !s1->core) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                continue;
+            }
+            for (int s = 0; s < steps; ++s) {
+                if (!slot->running.load(std::memory_order_acquire) ||
+                    slot->paused.load(std::memory_order_acquire) ||
+                    !s1->running.load(std::memory_order_acquire) ||
+                    s1->paused.load(std::memory_order_acquire)) {
+                    break;
+                }
+                const bool draw = (s == steps - 1);
+                runInterleavedGbaStep(slot, s1, draw, steps, postedFrames, postedFrames1, windowLockFailCount, windowLockFailCount1, cycleSkew);
+                ++emulatedFramesInWindow;
+                ++totalFrames;
+                slot->frameCounter.fetch_add(1, std::memory_order_relaxed);
+                s1->frameCounter.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
             std::lock_guard<std::mutex> lock(slot->coreMutex);
             if (!slot->core) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(8));
@@ -1317,126 +1550,22 @@ void emulationLoop(CoreSlot* slot) {
             }
 
             slot->core->setKeys(slot->core, slot->keyMask.load(std::memory_order_relaxed));
-
-            if (g_lockstep.active && g_lockstep.isGba &&
-                slot->core->platform(slot->core) == mPLATFORM_GBA) {
-                auto* gba = static_cast<struct GBA*>(slot->core->board);
-                if (gba && static_cast<int>(gba->sio.mode) != slot->lastSioMode) {
-                    const int prevMode = slot->lastSioMode;
-                    slot->lastSioMode = static_cast<int>(gba->sio.mode);
-                    const uint16_t* io = gba->memory.io;
-                    LOGI("Slot %d SIO mode changed: %d -> %d (SIOCNT=0x%04X RCNT=0x%04X SEND=0x%04X IE=0x%04X IME=%u)",
-                         slot->index,
-                         prevMode,
-                         slot->lastSioMode,
-                         io[0x128 >> 1],
-                         io[0x134 >> 1],
-                         io[0x12A >> 1],
-                         io[0x200 >> 1],
-                         io[0x208 >> 1] & 1u);
-                }
+            if (g_lockstep.active && g_lockstep.isGba) {
+                logSioModeIfChanged(slot);
             }
 
-            if (steps > 1) {
-                if (slot->scratchBuffer.size() < static_cast<size_t>(slot->videoWidth) * slot->videoHeight) {
-                    slot->scratchBuffer.resize(static_cast<size_t>(slot->videoWidth) * slot->videoHeight);
+            for (int s = 0; s < steps; ++s) {
+                if (!slot->running.load(std::memory_order_acquire) ||
+                    slot->paused.load(std::memory_order_acquire)) {
+                    break;
                 }
-                slot->core->setVideoBuffer(slot->core, slot->scratchBuffer.data(), slot->videoWidth);
-                for (int s = 0; s < steps - 1; ++s) {
-                    if (!slot->running.load(std::memory_order_acquire) ||
-                        slot->paused.load(std::memory_order_acquire)) {
-                        break;
-                    }
-                    slot->core->runFrame(slot->core);
-                    pumpAudioSamples(*slot, slot->core, steps);
-                    ++emulatedFramesInWindow;
-                    ++totalFrames;
-                }
+                runSingleStepWindowed(slot, s == steps - 1, postedFrames, windowLockFailCount, steps);
+                ++emulatedFramesInWindow;
+                ++totalFrames;
+                slot->frameCounter.fetch_add(1, std::memory_order_relaxed);
             }
-
-            if (!slot->running.load(std::memory_order_acquire) ||
-                slot->paused.load(std::memory_order_acquire)) {
-                continue;
-            }
-
-            bool posted = false;
-            {
-                std::lock_guard<std::mutex> wlock(slot->windowMutex);
-                if (slot->window) {
-                    ANativeWindow_Buffer buf{};
-                    if (ANativeWindow_lock(slot->window, &buf, nullptr) == 0) {
-                        slot->core->setVideoBuffer(
-                            slot->core,
-                            static_cast<color_t*>(buf.bits),
-                            static_cast<size_t>(buf.stride));
-                        slot->core->runFrame(slot->core);
-                        auto* pixels = static_cast<uint32_t*>(buf.bits);
-                        const int32_t maxH = buf.height < static_cast<int32_t>(slot->videoHeight)
-                            ? buf.height
-                            : static_cast<int32_t>(slot->videoHeight);
-                        const int32_t maxW = buf.width < static_cast<int32_t>(slot->videoWidth)
-                            ? buf.width
-                            : static_cast<int32_t>(slot->videoWidth);
-                        for (int32_t y = 0; y < maxH; ++y) {
-                            fillOpaqueAlphaRow(pixels + y * buf.stride, maxW);
-                        }
-                        const int thumbSlot = slot->pendingThumbSlot.exchange(0, std::memory_order_relaxed);
-                        if (thumbSlot > 0 && !slot->saveDir.empty() && !slot->romBase.empty()) {
-                            const std::string thumbPath = slot->saveDir + "/" + slot->romBase + ".ss" + std::to_string(thumbSlot) + ".bmp";
-                            writeBmpThumbnail(thumbPath, pixels, maxW, maxH, buf.stride);
-                        }
-                        if (slot->paused.load(std::memory_order_relaxed)) {
-                            slot->lastFrame.resize(static_cast<size_t>(maxW) * maxH);
-                            for (int32_t y = 0; y < maxH; ++y) {
-                                std::memcpy(slot->lastFrame.data() + y * maxW, pixels + y * buf.stride, static_cast<size_t>(maxW) * 4);
-                            }
-                        }
-                        ANativeWindow_unlockAndPost(slot->window);
-                        posted = true;
-                        ++postedFrames;
-                    } else {
-                        ++windowLockFailCount;
-                    }
-                }
-            }
-            if (!posted) {
-                if (slot->scratchBuffer.size() < static_cast<size_t>(slot->videoWidth) * slot->videoHeight) {
-                    slot->scratchBuffer.resize(static_cast<size_t>(slot->videoWidth) * slot->videoHeight);
-                }
-                slot->core->setVideoBuffer(slot->core, slot->scratchBuffer.data(), slot->videoWidth);
-                slot->core->runFrame(slot->core);
-            }
-            pumpAudioSamples(*slot, slot->core, steps);
-            ++emulatedFramesInWindow;
-            ++totalFrames;
         }
 
-        const uint64_t mine = slot->frameCounter.fetch_add(1, std::memory_order_acq_rel) + 1;
-        if (g_lockstep.active && g_lockstep.isGba) {
-            const CoreSlot& other = g_rt.slots[1 - slot->index];
-            if (other.running.load(std::memory_order_acquire) &&
-                !other.paused.load(std::memory_order_acquire)) {
-                std::unique_lock<std::mutex> lock(g_lockstep.mutex);
-                g_lockstep.broker.cv.notify_all();
-                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
-                g_lockstep.broker.cv.wait_until(lock, deadline, [slot, &other, mine] {
-                    if (!slot->running.load(std::memory_order_acquire) ||
-                        slot->paused.load(std::memory_order_acquire) ||
-                        !other.running.load(std::memory_order_acquire) ||
-                        other.paused.load(std::memory_order_acquire) ||
-                        g_lockstep.aborted.load(std::memory_order_acquire)) {
-                        return true;
-                    }
-                    const uint64_t otherFrames = other.frameCounter.load(std::memory_order_acquire);
-                    if (slot->index == 1 && g_lockstep.broker.masterWaiting) {
-                        return mine <= otherFrames + 2;
-                    }
-                    return mine <= otherFrames + 1;
-                });
-            }
-        } else {
-            g_lockstep.broker.cv.notify_all();
-        }
         if (steps > 1) {
             std::this_thread::yield();
         }
@@ -1446,6 +1575,10 @@ void emulationLoop(CoreSlot* slot) {
             const double fps = emulatedFramesInWindow / elapsedSec;
             slot->measuredFps.store(fps, std::memory_order_relaxed);
             slot->measuredSpeed.store(fps / 59.7275, std::memory_order_relaxed);
+            if (interleavedDual) {
+                g_rt.slots[1].measuredFps.store(fps, std::memory_order_relaxed);
+                g_rt.slots[1].measuredSpeed.store(fps / 59.7275, std::memory_order_relaxed);
+            }
             emulatedFramesInWindow = 0;
             lastStatTime = now;
         }
@@ -1455,57 +1588,14 @@ void emulationLoop(CoreSlot* slot) {
             lastHeartbeatTime = now;
             const double fps = slot->measuredFps.load(std::memory_order_relaxed);
             const double spd = slot->measuredSpeed.load(std::memory_order_relaxed);
-            const uint16_t keys = slot->keyMask.load(std::memory_order_relaxed);
-            if (g_lockstep.active && g_lockstep.isGba && slot->core) {
+            {
                 std::lock_guard<std::mutex> lock(slot->coreMutex);
-                if (slot->core && slot->core->platform(slot->core) == mPLATFORM_GBA) {
-                    auto* gba = static_cast<struct GBA*>(slot->core->board);
-                    const uint16_t* io = gba->memory.io;
-                    LOGD("[Heartbeat Slot %d] fps=%.1f (%.2fx) frames=%llu posted=%llu sioMode=%d SIOCNT=0x%04X RCNT=0x%04X SEND=0x%04X MULTI=[0x%04X,0x%04X] IE=0x%04X IF=0x%04X IME=%u keys=0x%04X",
-                         slot->index,
-                         fps,
-                         spd,
-                         static_cast<unsigned long long>(totalFrames),
-                         static_cast<unsigned long long>(postedFrames),
-                         static_cast<int>(gba->sio.mode),
-                         io[0x128 >> 1],
-                         io[0x134 >> 1],
-                         io[0x12A >> 1],
-                         io[0x120 >> 1],
-                         io[0x122 >> 1],
-                         io[0x200 >> 1],
-                         io[0x202 >> 1],
-                         io[0x208 >> 1] & 1u,
-                         keys);
-                }
-                if (slot->index == 0) {
-                    std::lock_guard<std::mutex> block(g_lockstep.mutex);
-                    LOGD("[Broker] conn=[%d,%d] xfer=%llu seq=%llu masterDone=%llu slaveDeliver=%llu q=%zu qDrop=%llu tx=[0x%04X,0x%04X] last=[0x%04X,0x%04X]",
-                         g_lockstep.broker.connected[0] ? 1 : 0,
-                         g_lockstep.broker.connected[1] ? 1 : 0,
-                         static_cast<unsigned long long>(g_lockstep.broker.xferCount),
-                         static_cast<unsigned long long>(g_lockstep.broker.packetSeq),
-                         static_cast<unsigned long long>(g_lockstep.broker.masterDoneCount),
-                         static_cast<unsigned long long>(g_lockstep.broker.slaveDeliverCount),
-                         g_lockstep.broker.slaveQueue.size(),
-                         static_cast<unsigned long long>(g_lockstep.broker.queueDropCount),
-                         g_lockstep.broker.txWord[0],
-                         g_lockstep.broker.txWord[1],
-                         g_lockstep.broker.lastPacket[0],
-                         g_lockstep.broker.lastPacket[1]);
-                }
-            } else {
-                LOGD("[Heartbeat Slot %d] fps=%.1f (%.2fx) frames=%llu posted=%llu keys=0x%04X",
-                     slot->index,
-                     fps,
-                     spd,
-                     static_cast<unsigned long long>(totalFrames),
-                     static_cast<unsigned long long>(postedFrames),
-                     keys);
+                logSlotHeartbeat(slot, fps, spd, totalFrames, postedFrames, windowLockFailCount);
             }
-            if (windowLockFailCount > 0) {
-                LOGW("Slot %d ANativeWindow_lock failed %d times in window", slot->index, windowLockFailCount);
-                windowLockFailCount = 0;
+            if (interleavedDual) {
+                CoreSlot* s1 = &g_rt.slots[1];
+                std::lock_guard<std::mutex> lock1(s1->coreMutex);
+                logSlotHeartbeat(s1, fps, spd, totalFrames, postedFrames1, windowLockFailCount1);
             }
         }
 
@@ -1544,41 +1634,12 @@ void emulationLoop(CoreSlot* slot) {
                 : static_cast<int64_t>(kTargetFrameDurationNs);
             nextFrameTime += std::chrono::nanoseconds(batchNs);
             if (nextFrameTime > clock::now()) {
-                if (slot->index == 1 &&
-                    g_lockstep.active &&
-                    g_lockstep.isGba &&
-                    g_lockstep.broker.irqEnabled[1]) {
-                    bool wokenEarly = false;
-                    {
-                        std::unique_lock<std::mutex> lock(g_lockstep.mutex);
-                        wokenEarly = g_lockstep.broker.cv.wait_until(lock, nextFrameTime, [slot] {
-                            if (!slot->running.load(std::memory_order_acquire) ||
-                                slot->paused.load(std::memory_order_acquire) ||
-                                g_lockstep.aborted.load(std::memory_order_acquire)) {
-                                return true;
-                            }
-                            if (g_lockstep.broker.masterWaiting) {
-                                return true;
-                            }
-                            const uint64_t myFrames = slot->frameCounter.load(std::memory_order_acquire);
-                            const uint64_t otherFrames = g_rt.slots[0].frameCounter.load(std::memory_order_acquire);
-                            return myFrames <= otherFrames &&
-                                   (!g_lockstep.broker.slaveQueue.empty() ||
-                                    g_lockstep.broker.packetSeq > g_lockstep.broker.slaveAckSeq);
-                        });
-                    }
-                    if (wokenEarly && clock::now() < nextFrameTime) {
-                        nextFrameTime = clock::now();
-                    }
-                } else {
-                    std::this_thread::sleep_until(nextFrameTime);
-                }
+                std::this_thread::sleep_until(nextFrameTime);
             } else {
                 nextFrameTime = clock::now();
             }
         }
     }
-
     LOGI("Emulation thread stopped for slot %d: frames=%llu posted=%llu",
          slot->index,
          static_cast<unsigned long long>(totalFrames),
