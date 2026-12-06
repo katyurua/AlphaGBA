@@ -279,6 +279,7 @@ struct CoreSlot {
     std::atomic<uint16_t> keyMask{0};
     std::atomic<double> measuredFps{0.0};
     std::atomic<double> measuredSpeed{1.0};
+    std::atomic<uint64_t> frameCounter{0};
 
     std::thread emuThread;
     std::vector<int16_t> tempAudioBuf;
@@ -524,13 +525,13 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
     }
 
     if (raiseIrq) {
-        callRaiseIrq(&GBARaiseIRQ, gba, 0x0080u);
+        callRaiseIrq(&GBARaiseIRQ, gba, static_cast<uint32_t>(GBA_IRQ_SIO));
     }
 
     // 定期在本端自己的 mTiming 上轮询中间人（完全不跨线程访问对方）
     if (g_lockstep.broker.connected[idx]) {
         node->eventScheduled = true;
-        mTimingSchedule(timing, &node->event, 2048);
+        mTimingSchedule(timing, &node->event, 1024);
     }
 }
 
@@ -1349,6 +1350,24 @@ void emulationLoop(CoreSlot* slot) {
             ++totalFrames;
         }
 
+        slot->frameCounter.fetch_add(1, std::memory_order_release);
+        if (g_lockstep.active && g_lockstep.isGba) {
+            const CoreSlot& other = g_rt.slots[1 - slot->index];
+            if (other.running.load(std::memory_order_acquire) &&
+                !other.paused.load(std::memory_order_acquire)) {
+                const uint64_t mine = slot->frameCounter.load(std::memory_order_acquire);
+                int waitLoops = 0;
+                while (mine > other.frameCounter.load(std::memory_order_acquire) + 2 &&
+                       waitLoops < 8 &&
+                       slot->running.load(std::memory_order_acquire) &&
+                       !slot->paused.load(std::memory_order_acquire) &&
+                       other.running.load(std::memory_order_acquire) &&
+                       !other.paused.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    ++waitLoops;
+                }
+            }
+        }
         if (steps > 1) {
             std::this_thread::yield();
         }
@@ -1555,6 +1574,7 @@ bool loadRomIntoSlot(int idx, const std::string& romPath, const std::string& sav
     s.loggedFirstAudio.store(false, std::memory_order_relaxed);
     s.loggedAudioDiag.store(false, std::memory_order_relaxed);
     s.lastSioMode = -1;
+    s.frameCounter.store(0, std::memory_order_relaxed);
 
     if (s.core) {
         s.core->deinit(s.core);
