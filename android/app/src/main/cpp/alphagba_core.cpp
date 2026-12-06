@@ -366,6 +366,7 @@ struct LockstepCoordinator {
     bool isGba = true;
     bool active = false;
     std::atomic<bool> aborted{false};
+    int64_t cycleSkew = 0;
     uint32_t stepStart[2] = {0, 0};
     int activeStepSlot = -1;
 
@@ -1580,7 +1581,6 @@ void emulationLoop(CoreSlot* slot) {
     uint64_t postedFrames1 = 0;
     int windowLockFailCount = 0;
     int windowLockFailCount1 = 0;
-    int64_t cycleSkew = 0;
     auto nextFrameTime = clock::now();
 
     LOGI("Emulation thread started for slot %d (speed=%.2fx fsMode=%d lockstep=%d)",
