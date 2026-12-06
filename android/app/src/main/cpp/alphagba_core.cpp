@@ -38,7 +38,9 @@ extern "C" {
 #include <mgba/internal/gb/gb.h>
 #include <mgba/internal/gb/sio.h>
 #include <mgba/internal/gb/sio/lockstep.h>
+#include <mgba/core/timing.h>
 #include <mgba/internal/gba/gba.h>
+#include <mgba/internal/gba/io.h>
 #include <mgba/internal/gba/sio.h>
 #include <mgba/internal/gba/sio/lockstep.h>
 #include <mgba-util/vfs.h>
@@ -309,19 +311,41 @@ struct EmulatorRuntime {
 
 EmulatorRuntime g_rt;
 
+// 自适应虚拟联机中间人（LinkBroker）：
+// 两个 GBA 实例不直接互相访问或阻塞，各自通过独立的 GBASIODriver 与中间人通信；
+// 中间人内部完成数据交换与状态自适应，彻底避免跨线程 mTiming 竞争与死锁。
+struct LinkBroker {
+    std::mutex mutex;
+    bool active = false;
+    bool connected[2] = {false, false};
+    uint16_t txWord[2] = {0xFFFF, 0xFFFF};
+    uint16_t lastPacket[2] = {0xFFFF, 0xFFFF};
+    uint64_t packetSeq = 0;
+    uint64_t xferCount = 0;
+};
+
+struct MiddlemanNode {
+    struct GBASIODriver d{};
+    struct mTimingEvent event{};
+    int slotIndex = 0;
+    uint64_t lastSeenSeq = 0;
+    bool eventScheduled = false;
+    bool transferPending = false;
+};
+
 struct LockstepCoordinator {
+    LinkBroker broker;
+    MiddlemanNode gbaNodes[2]{};
+    bool isGba = true;
+    bool active = false;
+    std::atomic<bool> aborted{false};
+
+    // GB/GBC 兼容保留
     std::mutex mutex;
     std::condition_variable cv;
-    bool active = false;
-    bool isGba = true;
-    std::atomic<bool> aborted{false};
     int64_t totalCycles[2] = {0, 0};
     int waitingCount = 0;
     uint64_t signalSeq = 0;
-    std::atomic<bool> loggedFirstSync{false};
-
-    struct GBASIOLockstep gba{};
-    struct GBASIOLockstepNode gbaNodes[2]{};
     struct GBSIOLockstep gb{};
     struct GBSIOLockstepNode gbNodes[2]{};
     bool nodeAttached[2] = {false, false};
@@ -329,6 +353,250 @@ struct LockstepCoordinator {
 
 LockstepCoordinator g_lockstep;
 
+template <typename Arg2, typename Arg3>
+void callRaiseIrq(void (*fn)(struct GBA*, Arg2, Arg3), struct GBA* gba, uint32_t bit) {
+    fn(gba, static_cast<Arg2>(bit), 0);
+}
+
+inline MiddlemanNode* nodeFromDriver(struct GBASIODriver* driver) {
+    return reinterpret_cast<MiddlemanNode*>(driver);
+}
+
+void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t /*cyclesLate*/) {
+    auto* node = static_cast<MiddlemanNode*>(context);
+    if (!node || !node->d.p || !node->d.p->p) return;
+    struct GBA* gba = node->d.p->p;
+    const int idx = node->slotIndex;
+    node->eventScheduled = false;
+
+    if (!g_lockstep.broker.active) return;
+
+    uint16_t* io = gba->memory.io;
+    const uint16_t siocnt = io[0x128 >> 1];
+
+    // 仅在 SIO_MULTI (bits 13:12 == 2, 但 io[0x128>>1] 可能只保留低14位) 模式下工作
+    bool raiseIrq = false;
+    uint16_t p0 = 0xFFFF;
+    uint16_t p1 = 0xFFFF;
+    bool bothConnected = false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+        bothConnected = g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1];
+
+        if (node->transferPending) {
+            // 本端作为 Master 发起的传输完成
+            node->transferPending = false;
+            p0 = g_lockstep.broker.lastPacket[0];
+            p1 = g_lockstep.broker.lastPacket[1];
+            io[0x120 >> 1] = p0;
+            io[0x122 >> 1] = p1;
+            io[0x124 >> 1] = 0xFFFF;
+            io[0x126 >> 1] = 0xFFFF;
+
+            uint16_t nextCnt = siocnt & ~0x0080u; // 清除 START 位
+            nextCnt &= ~0x0030u;                  // 清除 ID (P1=0)
+            nextCnt &= ~0x0004u;                  // SI=0 (Master)
+            if (bothConnected) {
+                nextCnt |= 0x0008u;               // SD=1 (已连接)
+            } else {
+                nextCnt &= ~0x0008u;
+            }
+            io[0x128 >> 1] = nextCnt;
+            if (nextCnt & 0x4000u) {
+                raiseIrq = true;
+            }
+        } else if (bothConnected && g_lockstep.broker.packetSeq != node->lastSeenSeq) {
+            // 从端收到中间人转发的新数据包
+            node->lastSeenSeq = g_lockstep.broker.packetSeq;
+            p0 = g_lockstep.broker.lastPacket[0];
+            p1 = g_lockstep.broker.lastPacket[1];
+            io[0x120 >> 1] = p0;
+            io[0x122 >> 1] = p1;
+            io[0x124 >> 1] = 0xFFFF;
+            io[0x126 >> 1] = 0xFFFF;
+
+            uint16_t nextCnt = siocnt & ~0x0080u;
+            nextCnt = (nextCnt & ~0x0030u) | static_cast<uint16_t>((idx & 3) << 4);
+            if (idx > 0) {
+                nextCnt |= 0x0004u; // SI=1 (Slave)
+            } else {
+                nextCnt &= ~0x0004u;
+            }
+            nextCnt |= 0x0008u;     // SD=1
+            io[0x128 >> 1] = nextCnt;
+            if (nextCnt & 0x4000u) {
+                raiseIrq = true;
+            }
+        } else {
+            // 维持连接状态位（SD/SI/ID），让游戏检测到联机线已插好
+            uint16_t nextCnt = siocnt;
+            nextCnt = (nextCnt & ~0x0030u) | static_cast<uint16_t>((idx & 3) << 4);
+            if (idx > 0) {
+                nextCnt |= 0x0004u;
+            } else {
+                nextCnt &= ~0x0004u;
+            }
+            if (bothConnected) {
+                nextCnt |= 0x0008u;
+            } else {
+                nextCnt &= ~0x0008u;
+            }
+            io[0x128 >> 1] = nextCnt;
+        }
+    }
+
+    if (raiseIrq) {
+        callRaiseIrq(&GBARaiseIRQ, gba, 0x0080u);
+    }
+
+    // 定期在本端自己的 mTiming 上轮询中间人（完全不跨线程访问对方）
+    if (g_lockstep.broker.connected[idx]) {
+        node->eventScheduled = true;
+        mTimingSchedule(timing, &node->event, 2048);
+    }
+}
+
+bool middlemanInit(struct GBASIODriver* driver) {
+    auto* node = nodeFromDriver(driver);
+    node->transferPending = false;
+    node->eventScheduled = false;
+    return true;
+}
+
+void middlemanDeinit(struct GBASIODriver* driver) {
+    auto* node = nodeFromDriver(driver);
+    if (node->eventScheduled && driver->p && driver->p->p) {
+        mTimingDeschedule(&driver->p->p->timing, &node->event);
+        node->eventScheduled = false;
+    }
+}
+
+bool middlemanLoad(struct GBASIODriver* driver) {
+    auto* node = nodeFromDriver(driver);
+    const int idx = node->slotIndex;
+    bool both = false;
+    {
+        std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+        g_lockstep.broker.connected[idx] = true;
+        node->lastSeenSeq = g_lockstep.broker.packetSeq;
+        both = g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1];
+    }
+    LOGI("Middleman: Slot %d entered SIO_MULTI (bothConnected=%d)", idx, both ? 1 : 0);
+    if (driver->p && driver->p->p) {
+        if (node->eventScheduled) {
+            mTimingDeschedule(&driver->p->p->timing, &node->event);
+        }
+        node->eventScheduled = true;
+        mTimingSchedule(&driver->p->p->timing, &node->event, 1024);
+    }
+    return true;
+}
+
+bool middlemanUnload(struct GBASIODriver* driver) {
+    auto* node = nodeFromDriver(driver);
+    const int idx = node->slotIndex;
+    {
+        std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+        g_lockstep.broker.connected[idx] = false;
+        g_lockstep.broker.txWord[idx] = 0xFFFF;
+    }
+    node->transferPending = false;
+    if (node->eventScheduled && driver->p && driver->p->p) {
+        mTimingDeschedule(&driver->p->p->timing, &node->event);
+        node->eventScheduled = false;
+    }
+    LOGD("Middleman: Slot %d exited SIO_MULTI", idx);
+    return true;
+}
+
+uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, uint16_t value) {
+    auto* node = nodeFromDriver(driver);
+    const int idx = node->slotIndex;
+    if (!driver->p || !driver->p->p) return value;
+    struct GBA* gba = driver->p->p;
+
+    if (address == 0x12A) { // REG_SIOMLT_SEND
+        std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+        g_lockstep.broker.txWord[idx] = value;
+        return value;
+    }
+
+    if (address == 0x128) { // REG_SIOCNT
+        const bool startBit = (value & 0x0080u) != 0;
+        if (startBit) {
+            uint64_t xferNum = 0;
+            uint16_t p0 = 0xFFFF;
+            uint16_t p1 = 0xFFFF;
+            {
+                std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+                g_lockstep.broker.txWord[idx] = gba->memory.io[0x12A >> 1];
+                p0 = g_lockstep.broker.connected[0] ? g_lockstep.broker.txWord[0] : 0xFFFF;
+                p1 = g_lockstep.broker.connected[1] ? g_lockstep.broker.txWord[1] : 0xFFFF;
+                g_lockstep.broker.lastPacket[0] = p0;
+                g_lockstep.broker.lastPacket[1] = p1;
+                ++g_lockstep.broker.packetSeq;
+                xferNum = ++g_lockstep.broker.xferCount;
+                node->lastSeenSeq = g_lockstep.broker.packetSeq;
+            }
+            node->transferPending = true;
+            if (node->eventScheduled) {
+                mTimingDeschedule(&gba->timing, &node->event);
+            }
+            node->eventScheduled = true;
+            mTimingSchedule(&gba->timing, &node->event, 1800);
+
+            if (xferNum <= 10 || (xferNum % 2000) == 0) {
+                LOGI("Middleman xfer#%llu by Slot %d: P1=0x%04X P2=0x%04X (conn=%d,%d)",
+                     static_cast<unsigned long long>(xferNum),
+                     idx,
+                     p0,
+                     p1,
+                     g_lockstep.broker.connected[0] ? 1 : 0,
+                     g_lockstep.broker.connected[1] ? 1 : 0);
+            }
+        }
+        // 更新状态位并保留模式位
+        std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+        const bool both = g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1];
+        uint16_t out = value;
+        out = (out & ~0x0030u) | static_cast<uint16_t>((idx & 3) << 4);
+        if (idx > 0) out |= 0x0004u; else out &= ~0x0004u;
+        if (both) out |= 0x0008u; else out &= ~0x0008u;
+        return out;
+    }
+
+    return value;
+}
+
+template <typename R, typename... Args>
+struct WriteRegAdapter {
+    static R call(Args... args) {
+        auto tup = std::tuple<Args...>(args...);
+        return middlemanWriteRegister(std::get<0>(tup), std::get<1>(tup), std::get<2>(tup));
+    }
+};
+template <typename R, typename... Args>
+constexpr auto makeWriteRegFn(R (*)(Args...)) -> R (*)(Args...) {
+    return &WriteRegAdapter<R, Args...>::call;
+}
+
+template <bool (*Impl)(struct GBASIODriver*), typename R, typename... Args>
+struct DriverBoolAdapter {
+    static R call(Args... args) {
+        auto tup = std::tuple<Args...>(args...);
+        bool ok = Impl(std::get<0>(tup));
+        if constexpr (!std::is_void_v<R>) {
+            return static_cast<R>(ok);
+        }
+    }
+};
+template <bool (*Impl)(struct GBASIODriver*), typename R, typename... Args>
+constexpr auto makeDriverFn(R (*)(Args...)) -> R (*)(Args...) {
+    return &DriverBoolAdapter<Impl, R, Args...>::call;
+}
+
+// GB/GBC Lockstep 回调保留
 inline bool bothSlotsActive() {
     return !g_lockstep.aborted.load(std::memory_order_acquire) &&
            g_rt.slots[0].running.load(std::memory_order_acquire) &&
@@ -337,49 +605,17 @@ inline bool bothSlotsActive() {
            !g_rt.slots[1].paused.load(std::memory_order_acquire);
 }
 
-bool lockstepSignal(struct mLockstep* lockstep, unsigned mask) {
-    std::unique_lock<std::mutex> lock(g_lockstep.mutex);
-    const uint64_t seq = ++g_lockstep.signalSeq;
-    if (seq <= 10 || (seq % 10000) == 0) {
-        LOGD("Lockstep signal#%llu: mask=0x%x attached=%d transferActive=%d waitCnt=%d cyc=(%lld,%lld)",
-             static_cast<unsigned long long>(seq),
-             mask,
-             lockstep ? lockstep->attached : -1,
-             lockstep ? lockstep->transferActive : -1,
-             g_lockstep.waitingCount,
-             static_cast<long long>(g_lockstep.totalCycles[0]),
-             static_cast<long long>(g_lockstep.totalCycles[1]));
-    }
-    if (lockstep && lockstep->transferActive && lockstep->attached > 1) {
-        static std::atomic<int> xferLogs{0};
-        if (xferLogs.fetch_add(1, std::memory_order_relaxed) < 10) {
-            LOGI("Lockstep signal xfer: mask=0x%x transferActive=%d waitCnt=%d cyc=(%lld,%lld)",
-                 mask,
-                 lockstep->transferActive,
-                 g_lockstep.waitingCount,
-                 static_cast<long long>(g_lockstep.totalCycles[0]),
-                 static_cast<long long>(g_lockstep.totalCycles[1]));
-        }
-    }
+bool lockstepSignal(struct mLockstep* /*lockstep*/, unsigned /*mask*/) {
+    std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+    ++g_lockstep.signalSeq;
     g_lockstep.cv.notify_all();
     return !g_lockstep.aborted.load(std::memory_order_acquire);
 }
 
-bool lockstepWait(struct mLockstep* lockstep, unsigned mask) {
+bool lockstepWait(struct mLockstep* /*lockstep*/, unsigned /*mask*/) {
     std::unique_lock<std::mutex> lock(g_lockstep.mutex);
     const uint64_t startSeq = g_lockstep.signalSeq;
     ++g_lockstep.waitingCount;
-    static std::atomic<int> waitLogs{0};
-    if (waitLogs.fetch_add(1, std::memory_order_relaxed) < 10) {
-        LOGI("Lockstep wait enter: mask=0x%x transferActive=%d waitCnt=%d seq=%llu cyc=(%lld,%lld)",
-             mask,
-             lockstep ? lockstep->transferActive : -1,
-             g_lockstep.waitingCount,
-             static_cast<unsigned long long>(startSeq),
-             static_cast<long long>(g_lockstep.totalCycles[0]),
-             static_cast<long long>(g_lockstep.totalCycles[1]));
-    }
-    // 唤醒可能正在 useCycles/addCycles 中等待的另一端，防止互相卡死
     g_lockstep.cv.notify_all();
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
     while (bothSlotsActive() &&
@@ -387,16 +623,7 @@ bool lockstepWait(struct mLockstep* lockstep, unsigned mask) {
            std::chrono::steady_clock::now() < deadline) {
         g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(1));
     }
-    const bool timedOut = (g_lockstep.signalSeq == startSeq &&
-                           std::chrono::steady_clock::now() >= deadline);
     --g_lockstep.waitingCount;
-    if (timedOut) {
-        LOGW("Lockstep wait timeout: mask=0x%x transferActive=%d seq=%llu",
-             mask,
-             lockstep ? lockstep->transferActive : -1,
-             static_cast<unsigned long long>(startSeq));
-        return false;
-    }
     return !g_lockstep.aborted.load(std::memory_order_acquire);
 }
 
@@ -420,19 +647,9 @@ void lockstepAddCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
 int32_t lockstepUseCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
     if (id < 0 || id >= 2) return cycles;
     std::unique_lock<std::mutex> lock(g_lockstep.mutex);
-    if (lockstep && lockstep->transferActive != 0) {
-        static std::atomic<int> useXferLogs{0};
-        if (useXferLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
-            LOGI("Lockstep useCycles xfer: id=%d cycles=%d transferActive=%d waitCnt=%d cyc=(%lld,%lld)",
-                 id, cycles, lockstep->transferActive, g_lockstep.waitingCount,
-                 static_cast<long long>(g_lockstep.totalCycles[0]),
-                 static_cast<long long>(g_lockstep.totalCycles[1]));
-        }
-    }
     if (lockstep && lockstep->attached > 1) {
         const int other = 1 - id;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
-        // 从端(id=1)绝不能超前主端(id=0)，确保主端发起联机传输时从端刚好在同步点后方
         while (bothSlotsActive() &&
                g_lockstep.waitingCount == 0 &&
                (g_lockstep.totalCycles[id] + cycles) > g_lockstep.totalCycles[other] &&
@@ -447,7 +664,6 @@ int32_t lockstepUseCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
 
 void onLockstepUnload(struct mLockstep* /*lockstep*/) {
     std::lock_guard<std::mutex> lock(g_lockstep.mutex);
-    LOGD("Lockstep node unload (SIO mode switch); waking waiters without aborting");
     g_lockstep.cv.notify_all();
 }
 
@@ -461,7 +677,6 @@ struct UnloadAdapter {
         }
     }
 };
-
 template <typename R, typename... Args>
 constexpr auto makeUnloadFn(R (*)(Args...)) -> R (*)(Args...) {
     return &UnloadAdapter<R, Args...>::call;
@@ -481,16 +696,19 @@ void detachDualLockstep() {
     if (!g_lockstep.active) return;
 
     if (g_lockstep.isGba) {
+        {
+            std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+            g_lockstep.broker.active = false;
+            g_lockstep.broker.connected[0] = false;
+            g_lockstep.broker.connected[1] = false;
+        }
         for (int i = 0; i < 2; ++i) {
             if (g_rt.slots[i].core && g_rt.slots[i].core->platform(g_rt.slots[i].core) == mPLATFORM_GBA) {
                 auto* gba = static_cast<struct GBA*>(g_rt.slots[i].core->board);
                 if (gba) GBASIOSetDriver(&gba->sio, nullptr, SIO_MULTI);
             }
-            if (g_lockstep.nodeAttached[i]) {
-                GBASIOLockstepDetachNode(&g_lockstep.gba, &g_lockstep.gbaNodes[i]);
-                g_lockstep.nodeAttached[i] = false;
-            }
         }
+        LOGI("GBA Middleman link-cable detached");
     } else {
         for (int i = 0; i < 2; ++i) {
             if (g_rt.slots[i].core && g_rt.slots[i].core->platform(g_rt.slots[i].core) == mPLATFORM_GB) {
@@ -502,9 +720,9 @@ void detachDualLockstep() {
                 g_lockstep.nodeAttached[i] = false;
             }
         }
+        LOGI("GB/GBC lockstep detached");
     }
     g_lockstep.active = false;
-    LOGI("Dual-screen lockstep detached");
 }
 
 void attachDualLockstep() {
@@ -516,37 +734,52 @@ void attachDualLockstep() {
     const auto p0 = c0->platform(c0);
     const auto p1 = c1->platform(c1);
     if (p0 != p1) {
-        LOGW("Dual-screen lockstep skipped: mismatched platforms (%d vs %d)",
+        LOGW("Dual-screen link skipped: mismatched platforms (%d vs %d)",
              static_cast<int>(p0), static_cast<int>(p1));
         return;
     }
 
     g_lockstep.aborted.store(false, std::memory_order_release);
-    g_lockstep.totalCycles[0] = 0;
-    g_lockstep.totalCycles[1] = 0;
-    g_lockstep.waitingCount = 0;
-    g_lockstep.signalSeq = 0;
-    g_lockstep.loggedFirstSync.store(false, std::memory_order_relaxed);
 
     if (p0 == mPLATFORM_GBA) {
         g_lockstep.isGba = true;
-        std::memset(&g_lockstep.gba, 0, sizeof(g_lockstep.gba));
-        std::memset(g_lockstep.gbaNodes, 0, sizeof(g_lockstep.gbaNodes));
-        GBASIOLockstepInit(&g_lockstep.gba);
-        bindLockstepCallbacks(&g_lockstep.gba.d);
+        {
+            std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+            g_lockstep.broker.active = true;
+            g_lockstep.broker.connected[0] = false;
+            g_lockstep.broker.connected[1] = false;
+            g_lockstep.broker.txWord[0] = 0xFFFF;
+            g_lockstep.broker.txWord[1] = 0xFFFF;
+            g_lockstep.broker.lastPacket[0] = 0xFFFF;
+            g_lockstep.broker.lastPacket[1] = 0xFFFF;
+            g_lockstep.broker.packetSeq = 0;
+            g_lockstep.broker.xferCount = 0;
+        }
         for (int i = 0; i < 2; ++i) {
-            GBASIOLockstepNodeCreate(&g_lockstep.gbaNodes[i]);
-            GBASIOLockstepAttachNode(&g_lockstep.gba, &g_lockstep.gbaNodes[i]);
-            LOGI("GBA Lockstep node[%d] attached (id=%d, attached=%d)",
-                 i, g_lockstep.gbaNodes[i].id, g_lockstep.gba.d.attached);
-            g_lockstep.nodeAttached[i] = true;
+            auto& node = g_lockstep.gbaNodes[i];
+            std::memset(&node, 0, sizeof(node));
+            node.slotIndex = i;
+            node.d.init = makeDriverFn<middlemanInit>(static_cast<decltype(node.d.init)>(nullptr));
+            node.d.deinit = middlemanDeinit;
+            node.d.load = makeDriverFn<middlemanLoad>(static_cast<decltype(node.d.load)>(nullptr));
+            node.d.unload = makeDriverFn<middlemanUnload>(static_cast<decltype(node.d.unload)>(nullptr));
+            node.d.writeRegister = makeWriteRegFn(static_cast<decltype(node.d.writeRegister)>(nullptr));
+            node.event.name = "AlphaGBA LinkBroker";
+            node.event.callback = middlemanProcessEvent;
+            node.event.context = &node;
+            node.event.priority = 0x30;
+
             auto* gba = static_cast<struct GBA*>(g_rt.slots[i].core->board);
-            if (gba) GBASIOSetDriver(&gba->sio, &g_lockstep.gbaNodes[i].d, SIO_MULTI);
+            if (gba) GBASIOSetDriver(&gba->sio, &node.d, SIO_MULTI);
         }
         g_lockstep.active = true;
-        LOGI("GBA Lockstep link-cable attached for 2 instances");
+        LOGI("GBA Middleman (LinkBroker) attached for 2 independent instances");
     } else if (p0 == mPLATFORM_GB) {
         g_lockstep.isGba = false;
+        g_lockstep.totalCycles[0] = 0;
+        g_lockstep.totalCycles[1] = 0;
+        g_lockstep.waitingCount = 0;
+        g_lockstep.signalSeq = 0;
         std::memset(&g_lockstep.gb, 0, sizeof(g_lockstep.gb));
         std::memset(g_lockstep.gbNodes, 0, sizeof(g_lockstep.gbNodes));
         GBSIOLockstepInit(&g_lockstep.gb);
@@ -795,12 +1028,7 @@ void emulationLoop(CoreSlot* slot) {
             }
 
             slot->core->setKeys(slot->core, slot->keyMask.load(std::memory_order_relaxed));
-            if (g_lockstep.active && g_lockstep.waitingCount > 0) {
-                static std::atomic<int> waitFrameLogs{0};
-                if (waitFrameLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
-                    LOGI("Slot %d frame tick while waitCnt=%d", slot->index, g_lockstep.waitingCount);
-                }
-            }
+
             if (g_lockstep.active && g_lockstep.isGba &&
                 slot->core->platform(slot->core) == mPLATFORM_GBA) {
                 auto* gba = static_cast<struct GBA*>(slot->core->board);
@@ -844,20 +1072,7 @@ void emulationLoop(CoreSlot* slot) {
                             slot->core,
                             static_cast<color_t*>(buf.bits),
                             static_cast<size_t>(buf.stride));
-                        const bool logWaitRun = g_lockstep.active && g_lockstep.waitingCount > 0;
-                        if (logWaitRun) {
-                            static std::atomic<int> runLogs{0};
-                            if (runLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
-                                LOGI("Slot %d before runFrame (waitCnt=%d)", slot->index, g_lockstep.waitingCount);
-                            }
-                        }
                         slot->core->runFrame(slot->core);
-                        if (logWaitRun) {
-                            static std::atomic<int> runEndLogs{0};
-                            if (runEndLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
-                                LOGI("Slot %d after runFrame (waitCnt=%d)", slot->index, g_lockstep.waitingCount);
-                            }
-                        }
                         auto* pixels = static_cast<uint32_t*>(buf.bits);
                         const int32_t maxH = buf.height < static_cast<int32_t>(slot->videoHeight)
                             ? buf.height
