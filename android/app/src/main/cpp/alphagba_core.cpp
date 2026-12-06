@@ -419,6 +419,15 @@ void lockstepAddCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
 int32_t lockstepUseCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
     if (id < 0 || id >= 2) return cycles;
     std::unique_lock<std::mutex> lock(g_lockstep.mutex);
+    if (lockstep && lockstep->transferActive != 0) {
+        static std::atomic<int> useXferLogs{0};
+        if (useXferLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
+            LOGI("Lockstep useCycles xfer: id=%d cycles=%d transferActive=%d waitCnt=%d cyc=(%lld,%lld)",
+                 id, cycles, lockstep->transferActive, g_lockstep.waitingCount,
+                 static_cast<long long>(g_lockstep.totalCycles[0]),
+                 static_cast<long long>(g_lockstep.totalCycles[1]));
+        }
+    }
     g_lockstep.totalCycles[id] += cycles;
     g_lockstep.cv.notify_all();
     if (lockstep && lockstep->attached > 1) {
@@ -784,6 +793,12 @@ void emulationLoop(CoreSlot* slot) {
             }
 
             slot->core->setKeys(slot->core, slot->keyMask.load(std::memory_order_relaxed));
+            if (g_lockstep.active && g_lockstep.waitingCount > 0) {
+                static std::atomic<int> waitFrameLogs{0};
+                if (waitFrameLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
+                    LOGI("Slot %d frame tick while waitCnt=%d", slot->index, g_lockstep.waitingCount);
+                }
+            }
             if (g_lockstep.active && g_lockstep.isGba &&
                 slot->core->platform(slot->core) == mPLATFORM_GBA) {
                 auto* gba = static_cast<struct GBA*>(slot->core->board);
@@ -880,7 +895,7 @@ void emulationLoop(CoreSlot* slot) {
             lastStatTime = now;
         }
 
-        if (speed < 1.5 && fsMode < 0) {
+        if (speed < 1.5 && fsMode < 0 && !g_lockstep.active) {
             const auto targetStepNs = std::chrono::nanoseconds(static_cast<int64_t>(kTargetFrameDurationNs));
             nextFrameTime += targetStepNs;
             int catchUp = 0;
