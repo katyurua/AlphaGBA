@@ -429,18 +429,19 @@ int32_t lockstepUseCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
                  static_cast<long long>(g_lockstep.totalCycles[1]));
         }
     }
-    g_lockstep.totalCycles[id] += cycles;
-    g_lockstep.cv.notify_all();
     if (lockstep && lockstep->attached > 1) {
         const int other = 1 - id;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
+        // 从端(id=1)绝不能超前主端(id=0)，确保主端发起联机传输时从端刚好在同步点后方
         while (bothSlotsActive() &&
                g_lockstep.waitingCount == 0 &&
-               (g_lockstep.totalCycles[id] - g_lockstep.totalCycles[other]) > 140000 &&
+               (g_lockstep.totalCycles[id] + cycles) > g_lockstep.totalCycles[other] &&
                std::chrono::steady_clock::now() < deadline) {
             g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(1));
         }
     }
+    g_lockstep.totalCycles[id] += cycles;
+    g_lockstep.cv.notify_all();
     return cycles;
 }
 
