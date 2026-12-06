@@ -765,7 +765,7 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
                 qSize = g_lockstep.broker.slaveQueue.size();
                 xferNum = ++g_lockstep.broker.xferCount;
             }
-            static constexpr int32_t kBaudCycles[4] = {63427, 16241, 10998, 5755};
+            static constexpr int32_t kBaudCycles[4] = {27962, 7000, 4660, 1800};
             const int32_t xferCycles = kBaudCycles[value & 3u];
             node->transferPending = true;
             if (node->eventScheduled) {
