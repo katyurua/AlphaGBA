@@ -1405,25 +1405,29 @@ void emulationLoop(CoreSlot* slot) {
             ++totalFrames;
         }
 
-        slot->frameCounter.fetch_add(1, std::memory_order_release);
+        const uint64_t mine = slot->frameCounter.fetch_add(1, std::memory_order_acq_rel) + 1;
+        g_lockstep.broker.cv.notify_all();
         if (g_lockstep.active && g_lockstep.isGba) {
             const CoreSlot& other = g_rt.slots[1 - slot->index];
             if (other.running.load(std::memory_order_acquire) &&
                 !other.paused.load(std::memory_order_acquire)) {
-                const uint64_t mine = slot->frameCounter.load(std::memory_order_acquire);
-                int waitLoops = 0;
-                while (mine > other.frameCounter.load(std::memory_order_acquire) + 2 &&
-                       waitLoops < 8 &&
-                       slot->running.load(std::memory_order_acquire) &&
-                       !slot->paused.load(std::memory_order_acquire) &&
-                       other.running.load(std::memory_order_acquire) &&
-                       !other.paused.load(std::memory_order_acquire)) {
-                    if (slot->index == 1 && g_lockstep.broker.packetSeq > g_lockstep.broker.slaveAckSeq) {
-                        break;
+                std::unique_lock<std::mutex> lock(g_lockstep.mutex);
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+                g_lockstep.broker.cv.wait_until(lock, deadline, [slot, &other, mine] {
+                    if (!slot->running.load(std::memory_order_acquire) ||
+                        slot->paused.load(std::memory_order_acquire) ||
+                        !other.running.load(std::memory_order_acquire) ||
+                        other.paused.load(std::memory_order_acquire) ||
+                        g_lockstep.aborted.load(std::memory_order_acquire)) {
+                        return true;
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    ++waitLoops;
-                }
+                    if (slot->index == 1 &&
+                        (!g_lockstep.broker.slaveQueue.empty() ||
+                         g_lockstep.broker.packetSeq > g_lockstep.broker.slaveAckSeq)) {
+                        return true;
+                    }
+                    return mine <= other.frameCounter.load(std::memory_order_acquire) + 1;
+                });
             }
         }
         if (steps > 1) {
