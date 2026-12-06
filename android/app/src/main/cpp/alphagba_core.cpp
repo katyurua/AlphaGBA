@@ -74,7 +74,7 @@ void crashSignalHandler(int sig, siginfo_t* info, void* ucontext) {
         int len = std::snprintf(
             buf,
             sizeof(buf),
-            "00:00:00.000 E [Crash] FATAL NATIVE SIGNAL %d (%s) addr=%p\n",
+            "23:59:59.999 E [Crash] FATAL NATIVE SIGNAL %d (%s) addr=%p\n",
             sig,
             name,
             info ? info->si_addr : nullptr);
@@ -337,12 +337,13 @@ inline bool bothSlotsActive() {
            !g_rt.slots[1].paused.load(std::memory_order_acquire);
 }
 
-bool lockstepSignal(struct mLockstep* lockstep, unsigned /*mask*/) {
+bool lockstepSignal(struct mLockstep* lockstep, unsigned mask) {
     std::unique_lock<std::mutex> lock(g_lockstep.mutex);
     const uint64_t seq = ++g_lockstep.signalSeq;
-    if (seq <= 10 || (seq % 5000) == 0) {
-        LOGD("Lockstep signal#%llu: attached=%d transferActive=%d waitCnt=%d cyc=(%lld,%lld)",
+    if (seq <= 10 || (seq % 10000) == 0) {
+        LOGD("Lockstep signal#%llu: mask=0x%x attached=%d transferActive=%d waitCnt=%d cyc=(%lld,%lld)",
              static_cast<unsigned long long>(seq),
+             mask,
              lockstep ? lockstep->attached : -1,
              lockstep ? lockstep->transferActive : -1,
              g_lockstep.waitingCount,
@@ -352,17 +353,12 @@ bool lockstepSignal(struct mLockstep* lockstep, unsigned /*mask*/) {
     if (lockstep && lockstep->transferActive && lockstep->attached > 1) {
         static std::atomic<int> xferLogs{0};
         if (xferLogs.fetch_add(1, std::memory_order_relaxed) < 10) {
-            LOGI("Lockstep transferActive=%d waitCnt=%d cyc=(%lld,%lld)",
+            LOGI("Lockstep signal xfer: mask=0x%x transferActive=%d waitCnt=%d cyc=(%lld,%lld)",
+                 mask,
                  lockstep->transferActive,
                  g_lockstep.waitingCount,
                  static_cast<long long>(g_lockstep.totalCycles[0]),
                  static_cast<long long>(g_lockstep.totalCycles[1]));
-        }
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
-        while (bothSlotsActive() &&
-               g_lockstep.waitingCount == 0 &&
-               std::chrono::steady_clock::now() < deadline) {
-            g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(1));
         }
     }
     g_lockstep.cv.notify_all();
@@ -371,29 +367,34 @@ bool lockstepSignal(struct mLockstep* lockstep, unsigned /*mask*/) {
 
 bool lockstepWait(struct mLockstep* lockstep, unsigned mask) {
     std::unique_lock<std::mutex> lock(g_lockstep.mutex);
+    const uint64_t startSeq = g_lockstep.signalSeq;
     ++g_lockstep.waitingCount;
     static std::atomic<int> waitLogs{0};
     if (waitLogs.fetch_add(1, std::memory_order_relaxed) < 10) {
-        LOGI("Lockstep wait enter: mask=0x%x transferActive=%d waitCnt=%d cyc=(%lld,%lld)",
+        LOGI("Lockstep wait enter: mask=0x%x transferActive=%d waitCnt=%d seq=%llu cyc=(%lld,%lld)",
              mask,
              lockstep ? lockstep->transferActive : -1,
              g_lockstep.waitingCount,
+             static_cast<unsigned long long>(startSeq),
              static_cast<long long>(g_lockstep.totalCycles[0]),
              static_cast<long long>(g_lockstep.totalCycles[1]));
     }
+    // 唤醒可能正在 useCycles/addCycles 中等待的另一端，防止互相卡死
     g_lockstep.cv.notify_all();
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
     while (bothSlotsActive() &&
-           lockstep &&
-           lockstep->transferActive != 0 &&
+           g_lockstep.signalSeq == startSeq &&
            std::chrono::steady_clock::now() < deadline) {
         g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(1));
     }
-    const bool timedOut = (lockstep && lockstep->transferActive != 0 &&
+    const bool timedOut = (g_lockstep.signalSeq == startSeq &&
                            std::chrono::steady_clock::now() >= deadline);
     --g_lockstep.waitingCount;
     if (timedOut) {
-        LOGW("Lockstep wait timeout: mask=0x%x transferActive=%d", mask, lockstep->transferActive);
+        LOGW("Lockstep wait timeout: mask=0x%x transferActive=%d seq=%llu",
+             mask,
+             lockstep ? lockstep->transferActive : -1,
+             static_cast<unsigned long long>(startSeq));
     }
     return !g_lockstep.aborted.load(std::memory_order_acquire);
 }
@@ -407,6 +408,7 @@ void lockstepAddCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
         const int other = 1 - id;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
         while (bothSlotsActive() &&
+               g_lockstep.waitingCount == 0 &&
                (g_lockstep.totalCycles[id] - g_lockstep.totalCycles[other]) > 16384 &&
                std::chrono::steady_clock::now() < deadline) {
             g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(1));
@@ -423,6 +425,7 @@ int32_t lockstepUseCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
         const int other = 1 - id;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
         while (bothSlotsActive() &&
+               g_lockstep.waitingCount == 0 &&
                (g_lockstep.totalCycles[id] - g_lockstep.totalCycles[other]) > 16384 &&
                std::chrono::steady_clock::now() < deadline) {
             g_lockstep.cv.wait_for(lock, std::chrono::milliseconds(1));
