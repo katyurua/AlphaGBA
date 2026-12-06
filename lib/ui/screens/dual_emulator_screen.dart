@@ -213,17 +213,26 @@ class _DualEmulatorScreenState extends State<DualEmulatorScreen>
     if (_activeSlot == slot) return;
     _dualInput.switchSlot(slot);
     setState(() => _activeSlot = slot);
+    DebugLogService.instance.info(
+      'Switched active screen to slot $slot',
+      source: 'DualScreen',
+    );
     await NativeBridge.methodChannel
         .invokeMethod<void>('setActiveSlot', {'slot': slot});
   }
 
   Future<void> _togglePause() async {
+    final nextPaused = !_paused;
+    DebugLogService.instance.info(
+      nextPaused ? 'Dual-screen paused' : 'Dual-screen resumed',
+      source: 'DualScreen',
+    );
     if (_paused) {
       await NativeBridge.methodChannel.invokeMethod<void>('resume');
     } else {
       await NativeBridge.methodChannel.invokeMethod<void>('pause');
     }
-    setState(() => _paused = !_paused);
+    setState(() => _paused = nextPaused);
   }
 
   Future<void> _cycleSpeed() async {

@@ -79,8 +79,8 @@ class DebugLogService {
 
   static final DebugLogService instance = DebugLogService();
 
-  static const int maxEntries = 800;
-  static const int maxCombinedEntries = 2000;
+  static const int maxEntries = 2000;
+  static const int maxCombinedEntries = 5000;
   static const Duration nativeReadTimeout = Duration(seconds: 2);
 
   static final RegExp _nativeLinePattern = RegExp(

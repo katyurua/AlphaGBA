@@ -52,8 +52,8 @@ extern "C" {
 
 namespace {
 
-constexpr size_t kMaxLogLines = 800;
-constexpr size_t kMaxLogFileBytes = 512 * 1024;
+constexpr size_t kMaxLogLines = 3000;
+constexpr size_t kMaxLogFileBytes = 2 * 1024 * 1024;
 std::mutex g_logMutex;
 std::deque<std::string> g_logLines;
 std::string g_logFilePath;
@@ -134,7 +134,7 @@ void initLogFileLocked(const std::string& path) {
             std::fseek(rf, 0, SEEK_SET);
         }
         std::deque<std::string> restored;
-        char lineBuf[1024];
+        char lineBuf[2048];
         while (std::fgets(lineBuf, sizeof(lineBuf), rf)) {
             size_t len = std::strlen(lineBuf);
             while (len > 0 && (lineBuf[len - 1] == '\n' || lineBuf[len - 1] == '\r')) {
@@ -177,7 +177,7 @@ void initLogFileLocked(const std::string& path) {
 void logMessage(int priority, const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    char body[768];
+    char body[1024];
     vsnprintf(body, sizeof(body), fmt, args);
     va_end(args);
 
@@ -208,7 +208,7 @@ void logMessage(int priority, const char* fmt, ...) {
     char stamp[16];
     std::strftime(stamp, sizeof(stamp), "%H:%M:%S", &local);
 
-    char line[832];
+    char line[1100];
     std::snprintf(
         line,
         sizeof(line),
@@ -314,14 +314,29 @@ EmulatorRuntime g_rt;
 // 自适应虚拟联机中间人（LinkBroker）：
 // 两个 GBA 实例不直接互相访问或阻塞，各自通过独立的 GBASIODriver 与中间人通信；
 // 中间人内部完成数据交换与状态自适应，彻底避免跨线程 mTiming 竞争与死锁。
+struct LinkPacket {
+    uint16_t p0 = 0xFFFF;
+    uint16_t p1 = 0xFFFF;
+    uint64_t seq = 0;
+};
+
 struct LinkBroker {
     std::mutex mutex;
     bool active = false;
     bool connected[2] = {false, false};
     uint16_t txWord[2] = {0xFFFF, 0xFFFF};
     uint16_t lastPacket[2] = {0xFFFF, 0xFFFF};
+    std::deque<LinkPacket> slaveQueue;
     uint64_t packetSeq = 0;
     uint64_t xferCount = 0;
+    uint64_t masterDoneCount = 0;
+    uint64_t slaveDeliverCount = 0;
+    uint64_t queueDropCount = 0;
+    uint64_t txWriteCount[2] = {0, 0};
+    uint64_t cntWriteCount[2] = {0, 0};
+    uint64_t otherRegWriteCount[2] = {0, 0};
+    uint16_t lastLoggedTxWord[2] = {0xFFFF, 0xFFFF};
+    uint16_t lastLoggedSiocntWrite[2] = {0xFFFF, 0xFFFF};
 };
 
 struct MiddlemanNode {
@@ -331,6 +346,10 @@ struct MiddlemanNode {
     uint64_t lastSeenSeq = 0;
     bool eventScheduled = false;
     bool transferPending = false;
+    uint16_t lastObservedRcnt = 0xFFFF;
+    uint16_t lastObservedSiocnt = 0xFFFF;
+    uint16_t lastObservedIe = 0xFFFF;
+    int stateChangeLogs = 0;
 };
 
 struct LockstepCoordinator {
@@ -362,7 +381,7 @@ inline MiddlemanNode* nodeFromDriver(struct GBASIODriver* driver) {
     return reinterpret_cast<MiddlemanNode*>(driver);
 }
 
-void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t /*cyclesLate*/) {
+void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
     auto* node = static_cast<MiddlemanNode*>(context);
     if (!node || !node->d.p || !node->d.p->p) return;
     struct GBA* gba = node->d.p->p;
@@ -373,15 +392,42 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t /*cyc
 
     uint16_t* io = gba->memory.io;
     const uint16_t siocnt = io[0x128 >> 1];
+    const uint16_t rcnt = io[0x134 >> 1];
+    const uint16_t ie = io[0x200 >> 1];
+    const uint16_t irqFlags = io[0x202 >> 1];
+    const uint16_t ime = io[0x208 >> 1];
+    const uint16_t sendReg = io[0x12A >> 1];
 
-    // 仅在 SIO_MULTI (bits 13:12 == 2, 但 io[0x128>>1] 可能只保留低14位) 模式下工作
+    if (node->stateChangeLogs < 40 &&
+        (rcnt != node->lastObservedRcnt ||
+         siocnt != node->lastObservedSiocnt ||
+         (ie & 0x0080u) != (node->lastObservedIe & 0x0080u))) {
+        ++node->stateChangeLogs;
+        LOGD("Middleman Slot %d state change: SIOCNT=0x%04X->0x%04X RCNT=0x%04X->0x%04X SEND=0x%04X IE=0x%04X IME=%u (late=%u)",
+             idx,
+             node->lastObservedSiocnt, siocnt,
+             node->lastObservedRcnt, rcnt,
+             sendReg, ie, ime & 1u, cyclesLate);
+        node->lastObservedRcnt = rcnt;
+        node->lastObservedSiocnt = siocnt;
+        node->lastObservedIe = ie;
+    }
+
     bool raiseIrq = false;
+    bool logMasterDone = false;
+    bool logSlaveDeliver = false;
     uint16_t p0 = 0xFFFF;
     uint16_t p1 = 0xFFFF;
+    uint16_t nextCnt = siocnt;
+    uint64_t doneNum = 0;
+    uint64_t deliverSeq = 0;
+    size_t qLeft = 0;
     bool bothConnected = false;
 
     {
         std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+        // 关键：每次轮询同步本端最新的 REG_SIOMLT_SEND (0x12A) 到中间人，确保从端回传数据不丢失
+        g_lockstep.broker.txWord[idx] = sendReg;
         bothConnected = g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1];
 
         if (node->transferPending) {
@@ -394,43 +440,60 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t /*cyc
             io[0x124 >> 1] = 0xFFFF;
             io[0x126 >> 1] = 0xFFFF;
 
-            uint16_t nextCnt = siocnt & ~0x0080u; // 清除 START 位
-            nextCnt &= ~0x0030u;                  // 清除 ID (P1=0)
-            nextCnt &= ~0x0004u;                  // SI=0 (Master)
+            nextCnt = siocnt & ~0x0080u; // 清除 START 位
+            nextCnt &= ~0x0030u;         // 清除 ID (P1=0)
+            nextCnt &= ~0x0004u;         // SI=0 (Master)
             if (bothConnected) {
-                nextCnt |= 0x0008u;               // SD=1 (已连接)
+                nextCnt |= 0x0008u;      // SD=1 (已连接)
             } else {
                 nextCnt &= ~0x0008u;
             }
             io[0x128 >> 1] = nextCnt;
+            node->lastObservedSiocnt = nextCnt;
             if (nextCnt & 0x4000u) {
                 raiseIrq = true;
             }
-        } else if (bothConnected && g_lockstep.broker.packetSeq != node->lastSeenSeq) {
-            // 从端收到中间人转发的新数据包
-            node->lastSeenSeq = g_lockstep.broker.packetSeq;
-            p0 = g_lockstep.broker.lastPacket[0];
-            p1 = g_lockstep.broker.lastPacket[1];
+            doneNum = ++g_lockstep.broker.masterDoneCount;
+            qLeft = g_lockstep.broker.slaveQueue.size();
+            static std::atomic<int> nzMasterLogs{0};
+            const bool nz = (p0 != 0 && p0 != 0xFFFF) || (p1 != 0 && p1 != 0xFFFF);
+            if (doneNum <= 25 || (doneNum % 500) == 0 ||
+                (nz && nzMasterLogs.fetch_add(1, std::memory_order_relaxed) < 30)) {
+                logMasterDone = true;
+            }
+        } else if (bothConnected && idx == 1 && !g_lockstep.broker.slaveQueue.empty()) {
+            // 从端按顺序取出中间人队列中的数据包
+            const LinkPacket pkt = g_lockstep.broker.slaveQueue.front();
+            g_lockstep.broker.slaveQueue.pop_front();
+            node->lastSeenSeq = pkt.seq;
+            deliverSeq = pkt.seq;
+            p0 = pkt.p0;
+            p1 = pkt.p1;
             io[0x120 >> 1] = p0;
             io[0x122 >> 1] = p1;
             io[0x124 >> 1] = 0xFFFF;
             io[0x126 >> 1] = 0xFFFF;
 
-            uint16_t nextCnt = siocnt & ~0x0080u;
+            nextCnt = siocnt & ~0x0080u;
             nextCnt = (nextCnt & ~0x0030u) | static_cast<uint16_t>((idx & 3) << 4);
-            if (idx > 0) {
-                nextCnt |= 0x0004u; // SI=1 (Slave)
-            } else {
-                nextCnt &= ~0x0004u;
-            }
-            nextCnt |= 0x0008u;     // SD=1
+            nextCnt |= 0x0004u; // SI=1 (Slave)
+            nextCnt |= 0x0008u; // SD=1
             io[0x128 >> 1] = nextCnt;
+            node->lastObservedSiocnt = nextCnt;
             if (nextCnt & 0x4000u) {
                 raiseIrq = true;
             }
+            doneNum = ++g_lockstep.broker.slaveDeliverCount;
+            qLeft = g_lockstep.broker.slaveQueue.size();
+            static std::atomic<int> nzSlaveLogs{0};
+            const bool nz = (p0 != 0 && p0 != 0xFFFF) || (p1 != 0 && p1 != 0xFFFF);
+            if (doneNum <= 25 || (doneNum % 500) == 0 ||
+                (nz && nzSlaveLogs.fetch_add(1, std::memory_order_relaxed) < 30)) {
+                logSlaveDeliver = true;
+            }
         } else {
             // 维持连接状态位（SD/SI/ID），让游戏检测到联机线已插好
-            uint16_t nextCnt = siocnt;
+            nextCnt = siocnt;
             nextCnt = (nextCnt & ~0x0030u) | static_cast<uint16_t>((idx & 3) << 4);
             if (idx > 0) {
                 nextCnt |= 0x0004u;
@@ -443,7 +506,21 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t /*cyc
                 nextCnt &= ~0x0008u;
             }
             io[0x128 >> 1] = nextCnt;
+            node->lastObservedSiocnt = nextCnt;
         }
+    }
+
+    if (logMasterDone) {
+        LOGI("Middleman Master(Slot %d) done #%llu: MULTI=[0x%04X,0x%04X] SIOCNT=0x%04X->0x%04X irq=%d q=%zu (IE=0x%04X IF=0x%04X IME=%u)",
+             idx,
+             static_cast<unsigned long long>(doneNum),
+             p0, p1, siocnt, nextCnt, raiseIrq ? 1 : 0, qLeft, ie, irqFlags, ime & 1u);
+    }
+    if (logSlaveDeliver) {
+        LOGI("Middleman -> Slot 1 delivered #%llu (seq=%llu): MULTI=[0x%04X,0x%04X] SIOCNT=0x%04X->0x%04X irq=%d qLeft=%zu (IE=0x%04X IF=0x%04X IME=%u)",
+             static_cast<unsigned long long>(doneNum),
+             static_cast<unsigned long long>(deliverSeq),
+             p0, p1, siocnt, nextCnt, raiseIrq ? 1 : 0, qLeft, ie, irqFlags, ime & 1u);
     }
 
     if (raiseIrq) {
@@ -461,15 +538,26 @@ bool middlemanInit(struct GBASIODriver* driver) {
     auto* node = nodeFromDriver(driver);
     node->transferPending = false;
     node->eventScheduled = false;
+    uint16_t siocnt = 0, rcnt = 0;
+    int mode = -1;
+    if (driver->p && driver->p->p) {
+        mode = static_cast<int>(driver->p->mode);
+        siocnt = driver->p->p->memory.io[0x128 >> 1];
+        rcnt = driver->p->p->memory.io[0x134 >> 1];
+    }
+    LOGI("Middleman init Slot %d (sioMode=%d SIOCNT=0x%04X RCNT=0x%04X)",
+         node->slotIndex, mode, siocnt, rcnt);
     return true;
 }
 
 void middlemanDeinit(struct GBASIODriver* driver) {
     auto* node = nodeFromDriver(driver);
+    const bool wasScheduled = node->eventScheduled;
     if (node->eventScheduled && driver->p && driver->p->p) {
         mTimingDeschedule(&driver->p->p->timing, &node->event);
         node->eventScheduled = false;
     }
+    LOGI("Middleman deinit Slot %d (wasScheduled=%d)", node->slotIndex, wasScheduled ? 1 : 0);
 }
 
 bool middlemanLoad(struct GBASIODriver* driver) {
@@ -482,14 +570,25 @@ bool middlemanLoad(struct GBASIODriver* driver) {
         node->lastSeenSeq = g_lockstep.broker.packetSeq;
         both = g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1];
     }
-    LOGI("Middleman: Slot %d entered SIO_MULTI (bothConnected=%d)", idx, both ? 1 : 0);
+    uint16_t siocnt = 0, rcnt = 0, sendReg = 0, ie = 0, ime = 0;
     if (driver->p && driver->p->p) {
+        const uint16_t* io = driver->p->p->memory.io;
+        siocnt = io[0x128 >> 1];
+        rcnt = io[0x134 >> 1];
+        sendReg = io[0x12A >> 1];
+        ie = io[0x200 >> 1];
+        ime = io[0x208 >> 1];
+        node->lastObservedSiocnt = siocnt;
+        node->lastObservedRcnt = rcnt;
+        node->lastObservedIe = ie;
         if (node->eventScheduled) {
             mTimingDeschedule(&driver->p->p->timing, &node->event);
         }
         node->eventScheduled = true;
         mTimingSchedule(&driver->p->p->timing, &node->event, 1024);
     }
+    LOGI("Middleman: Slot %d entered SIO_MULTI (bothConnected=%d SIOCNT=0x%04X RCNT=0x%04X SEND=0x%04X IE=0x%04X IME=%u)",
+         idx, both ? 1 : 0, siocnt, rcnt, sendReg, ie, ime & 1u);
     return true;
 }
 
@@ -506,7 +605,15 @@ bool middlemanUnload(struct GBASIODriver* driver) {
         mTimingDeschedule(&driver->p->p->timing, &node->event);
         node->eventScheduled = false;
     }
-    LOGD("Middleman: Slot %d exited SIO_MULTI", idx);
+    uint16_t siocnt = 0, rcnt = 0;
+    int mode = -1;
+    if (driver->p && driver->p->p) {
+        mode = static_cast<int>(driver->p->mode);
+        siocnt = driver->p->p->memory.io[0x128 >> 1];
+        rcnt = driver->p->p->memory.io[0x134 >> 1];
+    }
+    LOGI("Middleman: Slot %d exited SIO_MULTI (nextMode=%d SIOCNT=0x%04X RCNT=0x%04X)",
+         idx, mode, siocnt, rcnt);
     return true;
 }
 
@@ -515,19 +622,43 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
     const int idx = node->slotIndex;
     if (!driver->p || !driver->p->p) return value;
     struct GBA* gba = driver->p->p;
+    const uint16_t ie = gba->memory.io[0x200 >> 1];
+    const uint16_t ime = gba->memory.io[0x208 >> 1];
 
     if (address == 0x12A) { // REG_SIOMLT_SEND
-        std::lock_guard<std::mutex> lock(g_lockstep.mutex);
-        g_lockstep.broker.txWord[idx] = value;
+        uint16_t prev = 0xFFFF;
+        uint64_t cnt = 0;
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+            prev = g_lockstep.broker.txWord[idx];
+            g_lockstep.broker.txWord[idx] = value;
+            cnt = ++g_lockstep.broker.txWriteCount[idx];
+            changed = (value != g_lockstep.broker.lastLoggedTxWord[idx]);
+            if (changed || cnt <= 15) {
+                g_lockstep.broker.lastLoggedTxWord[idx] = value;
+            }
+        }
+        if (cnt <= 15 || (changed && cnt <= 80)) {
+            LOGD("Middleman Slot %d write REG_SIOMLT_SEND (#%llu): 0x%04X -> 0x%04X",
+                 idx, static_cast<unsigned long long>(cnt), prev, value);
+        }
         return value;
     }
 
     if (address == 0x128) { // REG_SIOCNT
         const bool startBit = (value & 0x0080u) != 0;
+        uint64_t xferNum = 0;
+        uint64_t droppedSeq = 0;
+        bool didDrop = false;
+        uint16_t p0 = 0xFFFF;
+        uint16_t p1 = 0xFFFF;
+        size_t qSize = 0;
+        bool both = false;
+        uint64_t cntWrites = 0;
+        bool cntChanged = false;
+
         if (startBit) {
-            uint64_t xferNum = 0;
-            uint16_t p0 = 0xFFFF;
-            uint16_t p1 = 0xFFFF;
             {
                 std::lock_guard<std::mutex> lock(g_lockstep.mutex);
                 g_lockstep.broker.txWord[idx] = gba->memory.io[0x12A >> 1];
@@ -535,9 +666,19 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
                 p1 = g_lockstep.broker.connected[1] ? g_lockstep.broker.txWord[1] : 0xFFFF;
                 g_lockstep.broker.lastPacket[0] = p0;
                 g_lockstep.broker.lastPacket[1] = p1;
-                ++g_lockstep.broker.packetSeq;
+                const uint64_t seq = ++g_lockstep.broker.packetSeq;
+                if (g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1]) {
+                    g_lockstep.broker.slaveQueue.push_back(LinkPacket{p0, p1, seq});
+                    if (g_lockstep.broker.slaveQueue.size() > 32) {
+                        droppedSeq = g_lockstep.broker.slaveQueue.front().seq;
+                        g_lockstep.broker.slaveQueue.pop_front();
+                        ++g_lockstep.broker.queueDropCount;
+                        didDrop = true;
+                    }
+                }
+                qSize = g_lockstep.broker.slaveQueue.size();
                 xferNum = ++g_lockstep.broker.xferCount;
-                node->lastSeenSeq = g_lockstep.broker.packetSeq;
+                node->lastSeenSeq = seq;
             }
             node->transferPending = true;
             if (node->eventScheduled) {
@@ -545,27 +686,72 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
             }
             node->eventScheduled = true;
             mTimingSchedule(&gba->timing, &node->event, 1800);
+        }
 
-            if (xferNum <= 10 || (xferNum % 2000) == 0) {
-                LOGI("Middleman xfer#%llu by Slot %d: P1=0x%04X P2=0x%04X (conn=%d,%d)",
+        uint16_t out = value;
+        {
+            std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+            both = g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1];
+            out = (out & ~0x0030u) | static_cast<uint16_t>((idx & 3) << 4);
+            if (idx > 0) out |= 0x0004u; else out &= ~0x0004u;
+            if (both) out |= 0x0008u; else out &= ~0x0008u;
+            cntWrites = ++g_lockstep.broker.cntWriteCount[idx];
+            cntChanged = (value != g_lockstep.broker.lastLoggedSiocntWrite[idx]);
+            if (cntChanged || cntWrites <= 20) {
+                g_lockstep.broker.lastLoggedSiocntWrite[idx] = value;
+            }
+            qSize = g_lockstep.broker.slaveQueue.size();
+        }
+
+        if (didDrop) {
+            LOGW("Middleman slaveQueue overflow (>32), dropped seq=%llu",
+                 static_cast<unsigned long long>(droppedSeq));
+        }
+
+        if (startBit) {
+            static std::atomic<int> nzXferLogs{0};
+            const bool nz = (p0 != 0 && p0 != 0xFFFF) || (p1 != 0 && p1 != 0xFFFF);
+            if (xferNum <= 25 || (xferNum % 500) == 0 ||
+                (nz && nzXferLogs.fetch_add(1, std::memory_order_relaxed) < 30)) {
+                LOGI("Middleman xfer#%llu by Slot %d: P1=0x%04X P2=0x%04X (conn=%d,%d q=%zu SIOCNT=0x%04X->0x%04X baud=%u irqEn=%d IE=0x%04X IME=%u)",
                      static_cast<unsigned long long>(xferNum),
                      idx,
                      p0,
                      p1,
                      g_lockstep.broker.connected[0] ? 1 : 0,
-                     g_lockstep.broker.connected[1] ? 1 : 0);
+                     g_lockstep.broker.connected[1] ? 1 : 0,
+                     qSize,
+                     value,
+                     out,
+                     value & 3u,
+                     (value & 0x4000u) ? 1 : 0,
+                     ie,
+                     ime & 1u);
             }
+        } else if (cntWrites <= 20 || (cntChanged && cntWrites <= 60)) {
+            LOGD("Middleman Slot %d write REG_SIOCNT (#%llu): in=0x%04X->out=0x%04X (baud=%u SI=%d SD=%d ID=%u IRQ=%d both=%d)",
+                 idx,
+                 static_cast<unsigned long long>(cntWrites),
+                 value,
+                 out,
+                 value & 3u,
+                 (out & 0x0004u) ? 1 : 0,
+                 (out & 0x0008u) ? 1 : 0,
+                 (out >> 4) & 3u,
+                 (out & 0x4000u) ? 1 : 0,
+                 both ? 1 : 0);
         }
-        // 更新状态位并保留模式位
-        std::lock_guard<std::mutex> lock(g_lockstep.mutex);
-        const bool both = g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1];
-        uint16_t out = value;
-        out = (out & ~0x0030u) | static_cast<uint16_t>((idx & 3) << 4);
-        if (idx > 0) out |= 0x0004u; else out &= ~0x0004u;
-        if (both) out |= 0x0008u; else out &= ~0x0008u;
         return out;
     }
 
+    uint64_t otherCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_lockstep.mutex);
+        otherCount = ++g_lockstep.broker.otherRegWriteCount[idx];
+    }
+    if (otherCount <= 30) {
+        LOGD("Middleman Slot %d write other SIO reg 0x%03X = 0x%04X", idx, address, value);
+    }
     return value;
 }
 
@@ -708,7 +894,13 @@ void detachDualLockstep() {
                 if (gba) GBASIOSetDriver(&gba->sio, nullptr, SIO_MULTI);
             }
         }
-        LOGI("GBA Middleman link-cable detached");
+        LOGI("GBA Middleman detached (totalXfer=%llu seq=%llu masterDone=%llu slaveDeliver=%llu qRem=%zu qDrop=%llu)",
+             static_cast<unsigned long long>(g_lockstep.broker.xferCount),
+             static_cast<unsigned long long>(g_lockstep.broker.packetSeq),
+             static_cast<unsigned long long>(g_lockstep.broker.masterDoneCount),
+             static_cast<unsigned long long>(g_lockstep.broker.slaveDeliverCount),
+             g_lockstep.broker.slaveQueue.size(),
+             static_cast<unsigned long long>(g_lockstep.broker.queueDropCount));
     } else {
         for (int i = 0; i < 2; ++i) {
             if (g_rt.slots[i].core && g_rt.slots[i].core->platform(g_rt.slots[i].core) == mPLATFORM_GB) {
@@ -752,8 +944,22 @@ void attachDualLockstep() {
             g_lockstep.broker.txWord[1] = 0xFFFF;
             g_lockstep.broker.lastPacket[0] = 0xFFFF;
             g_lockstep.broker.lastPacket[1] = 0xFFFF;
+            g_lockstep.broker.slaveQueue.clear();
             g_lockstep.broker.packetSeq = 0;
             g_lockstep.broker.xferCount = 0;
+            g_lockstep.broker.masterDoneCount = 0;
+            g_lockstep.broker.slaveDeliverCount = 0;
+            g_lockstep.broker.queueDropCount = 0;
+            g_lockstep.broker.txWriteCount[0] = 0;
+            g_lockstep.broker.txWriteCount[1] = 0;
+            g_lockstep.broker.cntWriteCount[0] = 0;
+            g_lockstep.broker.cntWriteCount[1] = 0;
+            g_lockstep.broker.otherRegWriteCount[0] = 0;
+            g_lockstep.broker.otherRegWriteCount[1] = 0;
+            g_lockstep.broker.lastLoggedTxWord[0] = 0xFFFF;
+            g_lockstep.broker.lastLoggedTxWord[1] = 0xFFFF;
+            g_lockstep.broker.lastLoggedSiocntWrite[0] = 0xFFFF;
+            g_lockstep.broker.lastLoggedSiocntWrite[1] = 0xFFFF;
         }
         for (int i = 0; i < 2; ++i) {
             auto& node = g_lockstep.gbaNodes[i];
@@ -773,7 +979,17 @@ void attachDualLockstep() {
             if (gba) GBASIOSetDriver(&gba->sio, &node.d, SIO_MULTI);
         }
         g_lockstep.active = true;
-        LOGI("GBA Middleman (LinkBroker) attached for 2 independent instances");
+        auto* gba0 = static_cast<struct GBA*>(c0->board);
+        auto* gba1 = static_cast<struct GBA*>(c1->board);
+        LOGI("GBA Middleman (LinkBroker) attached: slot0(mode=%d SIOCNT=0x%04X RCNT=0x%04X IE=0x%04X) slot1(mode=%d SIOCNT=0x%04X RCNT=0x%04X IE=0x%04X)",
+             gba0 ? static_cast<int>(gba0->sio.mode) : -1,
+             gba0 ? gba0->memory.io[0x128 >> 1] : 0,
+             gba0 ? gba0->memory.io[0x134 >> 1] : 0,
+             gba0 ? gba0->memory.io[0x200 >> 1] : 0,
+             gba1 ? static_cast<int>(gba1->sio.mode) : -1,
+             gba1 ? gba1->memory.io[0x128 >> 1] : 0,
+             gba1 ? gba1->memory.io[0x134 >> 1] : 0,
+             gba1 ? gba1->memory.io[0x200 >> 1] : 0);
     } else if (p0 == mPLATFORM_GB) {
         g_lockstep.isGba = false;
         g_lockstep.totalCycles[0] = 0;
@@ -926,6 +1142,11 @@ void pumpAudioSamples(CoreSlot& slot, struct mCore* core, int speedStepCount) {
     if (produced <= 0) return;
 
     // 双屏模式下仅当前激活屏幕输出音频，非激活屏幕仅排空 blip 缓冲
+    if (!slot.loggedFirstAudio.exchange(true, std::memory_order_relaxed)) {
+        LOGI("Slot %d first audio samples produced: %d frames (activeAudioSlot=%d)",
+             slot.index, produced, g_rt.activeAudioSlot.load(std::memory_order_relaxed));
+    }
+
     if (slot.index != g_rt.activeAudioSlot.load(std::memory_order_relaxed)) {
         return;
     }
@@ -1000,12 +1221,18 @@ inline void fillOpaqueAlphaRow(uint32_t* row, int32_t width) {
 void emulationLoop(CoreSlot* slot) {
     using clock = std::chrono::steady_clock;
     auto lastStatTime = clock::now();
+    auto lastHeartbeatTime = clock::now();
     int emulatedFramesInWindow = 0;
     uint64_t totalFrames = 0;
     uint64_t postedFrames = 0;
+    int windowLockFailCount = 0;
     auto nextFrameTime = clock::now();
 
-    LOGI("Emulation thread started for slot %d", slot->index);
+    LOGI("Emulation thread started for slot %d (speed=%.2fx fsMode=%d lockstep=%d)",
+         slot->index,
+         g_rt.speedMultiplier.load(std::memory_order_relaxed),
+         g_rt.frameskipMode.load(std::memory_order_relaxed),
+         g_lockstep.active ? 1 : 0);
     while (slot->running.load(std::memory_order_acquire)) {
         if (slot->paused.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
@@ -1033,10 +1260,18 @@ void emulationLoop(CoreSlot* slot) {
                 slot->core->platform(slot->core) == mPLATFORM_GBA) {
                 auto* gba = static_cast<struct GBA*>(slot->core->board);
                 if (gba && static_cast<int>(gba->sio.mode) != slot->lastSioMode) {
+                    const int prevMode = slot->lastSioMode;
                     slot->lastSioMode = static_cast<int>(gba->sio.mode);
-                    LOGI("Slot %d SIO mode changed -> %d",
+                    const uint16_t* io = gba->memory.io;
+                    LOGI("Slot %d SIO mode changed: %d -> %d (SIOCNT=0x%04X RCNT=0x%04X SEND=0x%04X IE=0x%04X IME=%u)",
                          slot->index,
-                         slot->lastSioMode);
+                         prevMode,
+                         slot->lastSioMode,
+                         io[0x128 >> 1],
+                         io[0x134 >> 1],
+                         io[0x12A >> 1],
+                         io[0x200 >> 1],
+                         io[0x208 >> 1] & 1u);
                 }
             }
 
@@ -1097,6 +1332,8 @@ void emulationLoop(CoreSlot* slot) {
                         ANativeWindow_unlockAndPost(slot->window);
                         posted = true;
                         ++postedFrames;
+                    } else {
+                        ++windowLockFailCount;
                     }
                 }
             }
@@ -1123,6 +1360,65 @@ void emulationLoop(CoreSlot* slot) {
             slot->measuredSpeed.store(fps / 59.7275, std::memory_order_relaxed);
             emulatedFramesInWindow = 0;
             lastStatTime = now;
+        }
+
+        const double hbInterval = g_lockstep.active ? 2.0 : 5.0;
+        if (std::chrono::duration<double>(now - lastHeartbeatTime).count() >= hbInterval) {
+            lastHeartbeatTime = now;
+            const double fps = slot->measuredFps.load(std::memory_order_relaxed);
+            const double spd = slot->measuredSpeed.load(std::memory_order_relaxed);
+            const uint16_t keys = slot->keyMask.load(std::memory_order_relaxed);
+            if (g_lockstep.active && g_lockstep.isGba && slot->core) {
+                std::lock_guard<std::mutex> lock(slot->coreMutex);
+                if (slot->core && slot->core->platform(slot->core) == mPLATFORM_GBA) {
+                    auto* gba = static_cast<struct GBA*>(slot->core->board);
+                    const uint16_t* io = gba->memory.io;
+                    LOGD("[Heartbeat Slot %d] fps=%.1f (%.2fx) frames=%llu posted=%llu sioMode=%d SIOCNT=0x%04X RCNT=0x%04X SEND=0x%04X MULTI=[0x%04X,0x%04X] IE=0x%04X IF=0x%04X IME=%u keys=0x%04X",
+                         slot->index,
+                         fps,
+                         spd,
+                         static_cast<unsigned long long>(totalFrames),
+                         static_cast<unsigned long long>(postedFrames),
+                         static_cast<int>(gba->sio.mode),
+                         io[0x128 >> 1],
+                         io[0x134 >> 1],
+                         io[0x12A >> 1],
+                         io[0x120 >> 1],
+                         io[0x122 >> 1],
+                         io[0x200 >> 1],
+                         io[0x202 >> 1],
+                         io[0x208 >> 1] & 1u,
+                         keys);
+                }
+                if (slot->index == 0) {
+                    std::lock_guard<std::mutex> block(g_lockstep.mutex);
+                    LOGD("[Broker] conn=[%d,%d] xfer=%llu seq=%llu masterDone=%llu slaveDeliver=%llu q=%zu qDrop=%llu tx=[0x%04X,0x%04X] last=[0x%04X,0x%04X]",
+                         g_lockstep.broker.connected[0] ? 1 : 0,
+                         g_lockstep.broker.connected[1] ? 1 : 0,
+                         static_cast<unsigned long long>(g_lockstep.broker.xferCount),
+                         static_cast<unsigned long long>(g_lockstep.broker.packetSeq),
+                         static_cast<unsigned long long>(g_lockstep.broker.masterDoneCount),
+                         static_cast<unsigned long long>(g_lockstep.broker.slaveDeliverCount),
+                         g_lockstep.broker.slaveQueue.size(),
+                         static_cast<unsigned long long>(g_lockstep.broker.queueDropCount),
+                         g_lockstep.broker.txWord[0],
+                         g_lockstep.broker.txWord[1],
+                         g_lockstep.broker.lastPacket[0],
+                         g_lockstep.broker.lastPacket[1]);
+                }
+            } else {
+                LOGD("[Heartbeat Slot %d] fps=%.1f (%.2fx) frames=%llu posted=%llu keys=0x%04X",
+                     slot->index,
+                     fps,
+                     spd,
+                     static_cast<unsigned long long>(totalFrames),
+                     static_cast<unsigned long long>(postedFrames),
+                     keys);
+            }
+            if (windowLockFailCount > 0) {
+                LOGW("Slot %d ANativeWindow_lock failed %d times in window", slot->index, windowLockFailCount);
+                windowLockFailCount = 0;
+            }
         }
 
         if (speed < 1.5 && fsMode < 0 && !g_lockstep.active) {
@@ -1219,6 +1515,8 @@ void stopLoopInternal() {
 }
 
 void setSurfaceForSlot(JNIEnv* env, int idx, jobject surface, jint width, jint height) {
+    LOGI("setSurfaceForSlot slot=%d surface=%s size=%dx%d",
+         idx, surface != nullptr ? "valid" : "null", static_cast<int>(width), static_cast<int>(height));
     CoreSlot& s = g_rt.slots[idx];
     std::lock_guard<std::mutex> lock(s.windowMutex);
     if (s.window) {
@@ -1302,10 +1600,21 @@ bool loadRomIntoSlot(int idx, const std::string& romPath, const std::string& sav
     if (left) blip_set_rates(left, freq, outSr);
     if (right) blip_set_rates(right, freq, outSr);
 
+    struct stat st{};
+    const long long romBytes = (stat(romPath.c_str(), &st) == 0) ? static_cast<long long>(st.st_size) : -1;
     s.core = core;
     outW = static_cast<int>(s.videoWidth);
     outH = static_cast<int>(s.videoHeight);
-    LOGI("Slot %d ROM ready: %s (%ux%u)", idx, romPath.c_str(), s.videoWidth, s.videoHeight);
+    LOGI("Slot %d ROM ready: %s (size=%lld bytes, platform=%d, freq=%u Hz, %ux%u, saveDir=%s, romBase=%s)",
+         idx,
+         romPath.c_str(),
+         romBytes,
+         static_cast<int>(core->platform(core)),
+         freq,
+         s.videoWidth,
+         s.videoHeight,
+         saveDir.c_str(),
+         s.romBase.c_str());
     return true;
 }
 
@@ -1403,6 +1712,8 @@ Java_com_alphagba_emu_MainActivity_nativeLoadDualRoms(
     const bool ok1 = loadRomIntoSlot(1, botRom, botSave, outArr[3], outArr[4]);
     outArr[0] = (ok0 && ok1) ? 1 : 0;
     g_rt.activeAudioSlot.store(0, std::memory_order_relaxed);
+    LOGI("nativeLoadDualRoms result=%d top=%s (%dx%d) bottom=%s (%dx%d)",
+         outArr[0], topRom.c_str(), outArr[1], outArr[2], botRom.c_str(), outArr[3], outArr[4]);
 
     jintArray result = env->NewIntArray(5);
     env->SetIntArrayRegion(result, 0, 5, outArr);
@@ -1420,6 +1731,7 @@ Java_com_alphagba_emu_MainActivity_nativeStartLoop(JNIEnv* /*env*/, jobject /*th
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeStartDualLoop(JNIEnv* /*env*/, jobject /*thiz*/) {
+    LOGI("nativeStartDualLoop called");
     stopLoopInternal();
     attachDualLockstep();
     startAudioEngine();
@@ -1482,7 +1794,9 @@ Java_com_alphagba_emu_MainActivity_nativeUnload(JNIEnv* /*env*/, jobject /*thiz*
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSetActiveSlot(JNIEnv* /*env*/, jobject /*thiz*/, jint slot) {
-    g_rt.activeAudioSlot.store(slot == 1 ? 1 : 0, std::memory_order_relaxed);
+    const int target = (slot == 1) ? 1 : 0;
+    g_rt.activeAudioSlot.store(target, std::memory_order_relaxed);
+    LOGI("nativeSetActiveSlot -> %d", target);
 }
 
 extern "C" JNIEXPORT void JNICALL
