@@ -682,7 +682,7 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
                     g_lockstep.broker.packetSeq > g_lockstep.broker.slaveAckSeq &&
                     g_rt.slots[1].running.load(std::memory_order_acquire) &&
                     !g_rt.slots[1].paused.load(std::memory_order_acquire)) {
-                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(12);
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
                     const bool ok = g_lockstep.broker.cv.wait_until(lock, deadline, [] {
                         return !g_lockstep.broker.active ||
                                !g_lockstep.broker.connected[1] ||
@@ -694,7 +694,7 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
                     });
                     static std::atomic<int> waitTimeoutLogs{0};
                     if (!ok && waitTimeoutLogs.fetch_add(1, std::memory_order_relaxed) < 20) {
-                        LOGW("Middleman Slot 0 wait_until(12ms) timed out: packetSeq=%llu slaveAckSeq=%llu",
+                        LOGW("Middleman Slot 0 wait_until(25ms) timed out: packetSeq=%llu slaveAckSeq=%llu",
                              static_cast<unsigned long long>(g_lockstep.broker.packetSeq),
                              static_cast<unsigned long long>(g_lockstep.broker.slaveAckSeq));
                     }
@@ -1418,6 +1418,9 @@ void emulationLoop(CoreSlot* slot) {
                        !slot->paused.load(std::memory_order_acquire) &&
                        other.running.load(std::memory_order_acquire) &&
                        !other.paused.load(std::memory_order_acquire)) {
+                    if (slot->index == 1 && g_lockstep.broker.packetSeq > g_lockstep.broker.slaveAckSeq) {
+                        break;
+                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     ++waitLoops;
                 }
@@ -1530,7 +1533,21 @@ void emulationLoop(CoreSlot* slot) {
                 : static_cast<int64_t>(kTargetFrameDurationNs);
             nextFrameTime += std::chrono::nanoseconds(batchNs);
             if (nextFrameTime > clock::now()) {
-                std::this_thread::sleep_until(nextFrameTime);
+                if (slot->index == 1 &&
+                    g_lockstep.active &&
+                    g_lockstep.isGba &&
+                    g_lockstep.broker.irqEnabled[1]) {
+                    std::unique_lock<std::mutex> lock(g_lockstep.mutex);
+                    g_lockstep.broker.cv.wait_until(lock, nextFrameTime, [slot] {
+                        return !slot->running.load(std::memory_order_acquire) ||
+                               slot->paused.load(std::memory_order_acquire) ||
+                               g_lockstep.aborted.load(std::memory_order_acquire) ||
+                               !g_lockstep.broker.slaveQueue.empty() ||
+                               g_lockstep.broker.packetSeq > g_lockstep.broker.slaveAckSeq;
+                    });
+                } else {
+                    std::this_thread::sleep_until(nextFrameTime);
+                }
             } else {
                 nextFrameTime = clock::now();
             }
