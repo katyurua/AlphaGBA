@@ -446,18 +446,20 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
             // 本端作为 Master 发起的传输完成：在传输结束时刻采样双方最新的 REG_SIOMLT_SEND (0x12A)
             node->transferPending = false;
             g_lockstep.broker.txWord[idx] = sendReg;
-            struct GBA* gba1 = (idx == 0 && g_lockstep.broker.connected[1] &&
-                                g_rt.slots[1].core && g_rt.slots[1].core->platform(g_rt.slots[1].core) == mPLATFORM_GBA)
-                ? static_cast<struct GBA*>(g_rt.slots[1].core->board)
-                : nullptr;
-            if (gba1) {
-                g_lockstep.broker.txWord[1] = gba1->memory.io[0x12A >> 1];
-            }
             p0 = g_lockstep.broker.connected[0] ? g_lockstep.broker.txWord[0] : 0xFFFF;
             p1 = g_lockstep.broker.connected[1] ? g_lockstep.broker.txWord[1] : 0xFFFF;
             g_lockstep.broker.lastPacket[0] = p0;
             g_lockstep.broker.lastPacket[1] = p1;
             const uint64_t seq = ++g_lockstep.broker.packetSeq;
+            if (bothConnected) {
+                g_lockstep.broker.slaveQueue.push_back(LinkPacket{p0, p1, seq});
+                if (g_lockstep.broker.slaveQueue.size() > 32) {
+                    g_lockstep.broker.slaveQueue.pop_front();
+                    ++g_lockstep.broker.queueDropCount;
+                }
+            } else {
+                g_lockstep.broker.slaveAckSeq = seq;
+            }
             node->lastSeenSeq = seq;
             io[0x120 >> 1] = p0;
             io[0x122 >> 1] = p1;
@@ -477,30 +479,6 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
             node->lastObservedSiocnt = nextCnt;
             if (nextCnt & 0x4000u) {
                 raiseIrq = true;
-            }
-
-            // 单线程周期交错模式下，在同一时刻直接向 Slot 1 投递数据包并触发 SIO IRQ，消除 256 周期滞后
-            if (bothConnected && gba1) {
-                uint16_t* io1 = gba1->memory.io;
-                io1[0x120 >> 1] = p0;
-                io1[0x122 >> 1] = p1;
-                io1[0x124 >> 1] = 0xFFFF;
-                io1[0x126 >> 1] = 0xFFFF;
-                uint16_t cnt1 = (gba1->sio.siocnt ? gba1->sio.siocnt : io1[0x128 >> 1]) & ~0x0080u;
-                cnt1 = (cnt1 & ~0x0030u) | (1u << 4);
-                cnt1 |= 0x0004u; // SI=1 (Slave)
-                cnt1 |= 0x0008u; // SD=1
-                io1[0x128 >> 1] = cnt1;
-                gba1->sio.siocnt = cnt1;
-                g_lockstep.gbaNodes[1].lastSeenSeq = seq;
-                g_lockstep.gbaNodes[1].lastObservedSiocnt = cnt1;
-                g_lockstep.broker.slaveAckSeq = seq;
-                ++g_lockstep.broker.slaveDeliverCount;
-                if (cnt1 & 0x4000u) {
-                    callRaiseIrq(&GBARaiseIRQ, gba1, static_cast<uint32_t>(GBA_IRQ_SIO));
-                }
-            } else {
-                g_lockstep.broker.slaveAckSeq = seq;
             }
 
             doneNum = ++g_lockstep.broker.masterDoneCount;
@@ -538,6 +516,7 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
             nextCnt |= 0x0004u; // SI=1 (Slave)
             nextCnt |= 0x0008u; // SD=1
             io[0x128 >> 1] = nextCnt;
+            gba->sio.siocnt = nextCnt;
             node->lastObservedSiocnt = nextCnt;
             if (nextCnt & 0x4000u) {
                 raiseIrq = true;
@@ -590,7 +569,8 @@ void middlemanProcessEvent(struct mTiming* timing, void* context, uint32_t cycle
     // 定期在本端自己的 mTiming 上轮询中间人（与单线程周期交错配合，256周期≈15微秒内响应）
     if (g_lockstep.broker.connected[idx]) {
         node->eventScheduled = true;
-        mTimingSchedule(timing, &node->event, 256);
+        const int32_t pollCycles = (idx == 1 && g_lockstep.broker.irqEnabled[1]) ? 64 : 512;
+        mTimingSchedule(timing, &node->event, pollCycles);
     }
 }
 
