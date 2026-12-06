@@ -350,6 +350,14 @@ bool lockstepSignal(struct mLockstep* lockstep, unsigned /*mask*/) {
              static_cast<long long>(g_lockstep.totalCycles[1]));
     }
     if (lockstep && lockstep->transferActive && lockstep->attached > 1) {
+        static std::atomic<int> xferLogs{0};
+        if (xferLogs.fetch_add(1, std::memory_order_relaxed) < 10) {
+            LOGI("Lockstep transferActive=%d waitCnt=%d cyc=(%lld,%lld)",
+                 lockstep->transferActive,
+                 g_lockstep.waitingCount,
+                 static_cast<long long>(g_lockstep.totalCycles[0]),
+                 static_cast<long long>(g_lockstep.totalCycles[1]));
+        }
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
         while (bothSlotsActive() &&
                g_lockstep.waitingCount == 0 &&
@@ -414,7 +422,7 @@ int32_t lockstepUseCycles(struct mLockstep* lockstep, int id, int32_t cycles) {
 
 void onLockstepUnload(struct mLockstep* /*lockstep*/) {
     std::lock_guard<std::mutex> lock(g_lockstep.mutex);
-    g_lockstep.aborted.store(true, std::memory_order_release);
+    LOGD("Lockstep node unload (SIO mode switch); waking waiters without aborting");
     g_lockstep.cv.notify_all();
 }
 
