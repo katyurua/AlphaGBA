@@ -653,7 +653,8 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
                 g_lockstep.broker.lastLoggedTxWord[idx] = value;
             }
         }
-        if (cnt <= 15 || (changed && cnt <= 80)) {
+        static std::atomic<int> txChangeLogs{0};
+        if (cnt <= 15 || (changed && txChangeLogs.fetch_add(1, std::memory_order_relaxed) < 200)) {
             LOGD("Middleman Slot %d write REG_SIOMLT_SEND (#%llu): 0x%04X -> 0x%04X",
                  idx, static_cast<unsigned long long>(cnt), prev, value);
         }
@@ -682,7 +683,7 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
                     g_rt.slots[1].running.load(std::memory_order_acquire) &&
                     !g_rt.slots[1].paused.load(std::memory_order_acquire)) {
                     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(12);
-                    g_lockstep.broker.cv.wait_until(lock, deadline, [] {
+                    const bool ok = g_lockstep.broker.cv.wait_until(lock, deadline, [] {
                         return !g_lockstep.broker.active ||
                                !g_lockstep.broker.connected[1] ||
                                !g_lockstep.broker.irqEnabled[1] ||
@@ -691,6 +692,12 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
                                g_rt.slots[1].paused.load(std::memory_order_acquire) ||
                                g_lockstep.broker.slaveAckSeq >= g_lockstep.broker.packetSeq;
                     });
+                    static std::atomic<int> waitTimeoutLogs{0};
+                    if (!ok && waitTimeoutLogs.fetch_add(1, std::memory_order_relaxed) < 20) {
+                        LOGW("Middleman Slot 0 wait_until(12ms) timed out: packetSeq=%llu slaveAckSeq=%llu",
+                             static_cast<unsigned long long>(g_lockstep.broker.packetSeq),
+                             static_cast<unsigned long long>(g_lockstep.broker.slaveAckSeq));
+                    }
                 }
                 g_lockstep.broker.txWord[idx] = gba->memory.io[0x12A >> 1];
                 p0 = g_lockstep.broker.connected[0] ? g_lockstep.broker.txWord[0] : 0xFFFF;
@@ -744,12 +751,18 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
 
         if (startBit) {
             static std::atomic<int> nzXferLogs{0};
-            static std::atomic<int> dataXferLogs{0};
+            static std::atomic<int> pktChangeLogs{0};
+            static uint16_t prevLoggedP0 = 0xFFFF;
+            static uint16_t prevLoggedP1 = 0xFFFF;
             const bool nz = (p0 != 0 && p0 != 0xFFFF) || (p1 != 0 && p1 != 0xFFFF);
-            const bool isGameData = nz && (p0 != 0xB9A0u || p1 != 0xB9A0u);
+            const bool pktChanged = (p0 != prevLoggedP0 || p1 != prevLoggedP1);
+            if (pktChanged) {
+                prevLoggedP0 = p0;
+                prevLoggedP1 = p1;
+            }
             if (xferNum <= 25 || (xferNum % 500) == 0 ||
                 (nz && nzXferLogs.fetch_add(1, std::memory_order_relaxed) < 15) ||
-                (isGameData && dataXferLogs.fetch_add(1, std::memory_order_relaxed) < 40)) {
+                (pktChanged && pktChangeLogs.fetch_add(1, std::memory_order_relaxed) < 200)) {
                 LOGI("Middleman xfer#%llu by Slot %d: P1=0x%04X P2=0x%04X (conn=%d,%d q=%zu SIOCNT=0x%04X->0x%04X baud=%u irqEn=%d IE=0x%04X IME=%u)",
                      static_cast<unsigned long long>(xferNum),
                      idx,
