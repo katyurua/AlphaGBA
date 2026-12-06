@@ -842,7 +842,20 @@ void emulationLoop(CoreSlot* slot) {
                             slot->core,
                             static_cast<color_t*>(buf.bits),
                             static_cast<size_t>(buf.stride));
+                        const bool logWaitRun = g_lockstep.active && g_lockstep.waitingCount > 0;
+                        if (logWaitRun) {
+                            static std::atomic<int> runLogs{0};
+                            if (runLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                                LOGI("Slot %d before runFrame (waitCnt=%d)", slot->index, g_lockstep.waitingCount);
+                            }
+                        }
                         slot->core->runFrame(slot->core);
+                        if (logWaitRun) {
+                            static std::atomic<int> runEndLogs{0};
+                            if (runEndLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                                LOGI("Slot %d after runFrame (waitCnt=%d)", slot->index, g_lockstep.waitingCount);
+                            }
+                        }
                         auto* pixels = static_cast<uint32_t*>(buf.bits);
                         const int32_t maxH = buf.height < static_cast<int32_t>(slot->videoHeight)
                             ? buf.height
