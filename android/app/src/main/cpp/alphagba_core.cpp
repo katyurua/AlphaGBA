@@ -1683,26 +1683,62 @@ void runInterleavedGbaStep(CoreSlot* s0, CoreSlot* s1, bool drawToWindow, int st
     const uint32_t start1 = mTimingCurrentTime(&gba1->timing);
     constexpr uint32_t kMaxFrameCycles = 350000u;
 
-    while (true) {
+    while (s0->running.load(std::memory_order_relaxed) &&
+           s1->running.load(std::memory_order_relaxed)) {
         const bool need0 = (c0->frameCounter(c0) == fc0) && ((mTimingCurrentTime(&gba0->timing) - start0) < kMaxFrameCycles);
         const bool need1 = (c1->frameCounter(c1) == fc1) && ((mTimingCurrentTime(&gba1->timing) - start1) < kMaxFrameCycles);
         if (!need0 && !need1) break;
-        if (need0 && (!need1 || g_lockstep.cycleSkew <= 0)) {
-            const uint32_t before = mTimingCurrentTime(&gba0->timing);
-            g_lockstep.stepStart[0] = before;
-            g_lockstep.activeStepSlot = 0;
-            c0->runLoop(c0);
-            g_lockstep.activeStepSlot = -1;
-            const uint32_t after = mTimingCurrentTime(&gba0->timing);
-            g_lockstep.cycleSkew += static_cast<int32_t>(after - before);
+
+        // 当双端均已进入 SIO_MULTI 联机模式时，切换为指令级精确锁步（step），
+        // 确保 Master 每次传输完成时 Slave 已同步执行完上一轮 SIO 中断并更新了 0x12A，
+        // 彻底消除单帧 runLoop 造成的丢包与过期数据导致的通讯错误。
+        const bool tightSync = g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1];
+        if (tightSync) {
+            if (need0 && (!need1 || g_lockstep.cycleSkew <= 0)) {
+                const uint32_t before = mTimingCurrentTime(&gba0->timing);
+                g_lockstep.stepStart[0] = before;
+                g_lockstep.activeStepSlot = 0;
+                for (int k = 0; k < 16 && (!need1 || g_lockstep.cycleSkew <= 0); ++k) {
+                    const uint32_t b = mTimingCurrentTime(&gba0->timing);
+                    c0->step(c0);
+                    const uint32_t a = mTimingCurrentTime(&gba0->timing);
+                    g_lockstep.cycleSkew += static_cast<int32_t>(a - b);
+                    if (c0->frameCounter(c0) != fc0) break;
+                    if (!g_lockstep.broker.connected[0] || !g_lockstep.broker.connected[1]) break;
+                }
+                g_lockstep.activeStepSlot = -1;
+            } else {
+                const uint32_t before = mTimingCurrentTime(&gba1->timing);
+                g_lockstep.stepStart[1] = before;
+                g_lockstep.activeStepSlot = 1;
+                for (int k = 0; k < 16 && (!need0 || g_lockstep.cycleSkew > 0); ++k) {
+                    const uint32_t b = mTimingCurrentTime(&gba1->timing);
+                    c1->step(c1);
+                    const uint32_t a = mTimingCurrentTime(&gba1->timing);
+                    g_lockstep.cycleSkew -= static_cast<int32_t>(a - b);
+                    if (c1->frameCounter(c1) != fc1) break;
+                    if (!g_lockstep.broker.connected[0] || !g_lockstep.broker.connected[1]) break;
+                }
+                g_lockstep.activeStepSlot = -1;
+            }
         } else {
-            const uint32_t before = mTimingCurrentTime(&gba1->timing);
-            g_lockstep.stepStart[1] = before;
-            g_lockstep.activeStepSlot = 1;
-            c1->runLoop(c1);
-            g_lockstep.activeStepSlot = -1;
-            const uint32_t after = mTimingCurrentTime(&gba1->timing);
-            g_lockstep.cycleSkew -= static_cast<int32_t>(after - before);
+            if (need0 && (!need1 || g_lockstep.cycleSkew <= 0)) {
+                const uint32_t before = mTimingCurrentTime(&gba0->timing);
+                g_lockstep.stepStart[0] = before;
+                g_lockstep.activeStepSlot = 0;
+                c0->runLoop(c0);
+                g_lockstep.activeStepSlot = -1;
+                const uint32_t after = mTimingCurrentTime(&gba0->timing);
+                g_lockstep.cycleSkew += static_cast<int32_t>(after - before);
+            } else {
+                const uint32_t before = mTimingCurrentTime(&gba1->timing);
+                g_lockstep.stepStart[1] = before;
+                g_lockstep.activeStepSlot = 1;
+                c1->runLoop(c1);
+                g_lockstep.activeStepSlot = -1;
+                const uint32_t after = mTimingCurrentTime(&gba1->timing);
+                g_lockstep.cycleSkew -= static_cast<int32_t>(after - before);
+            }
         }
     }
 
@@ -2682,7 +2718,7 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_alphagba_emu_MainActivity_nativeGetLinkDebugInfo(
     JNIEnv* env,
     jobject /*thiz*/) {
-    char buf[4096];
+    char buf[4096] = {0};
     size_t pos = 0;
     auto append = [&](const char* fmt, ...) {
         if (pos >= sizeof(buf) - 1) return;
@@ -2815,5 +2851,6 @@ Java_com_alphagba_emu_MainActivity_nativeGetLinkDebugInfo(
         append("}");
     }
     append("]}");
+    buf[sizeof(buf) - 1] = '\0';
     return env->NewStringUTF(buf);
 }
