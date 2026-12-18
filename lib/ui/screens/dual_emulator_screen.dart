@@ -373,8 +373,10 @@ class _DualEmulatorScreenState extends State<DualEmulatorScreen>
 
         return Scaffold(
           backgroundColor: palette.shellBackground,
-          body: SafeArea(
-            child: Column(
+          body: Stack(
+            children: [
+              SafeArea(
+                child: Column(
               children: [
                 Padding(
                   padding:
@@ -528,11 +530,13 @@ class _DualEmulatorScreenState extends State<DualEmulatorScreen>
                     ],
                   ),
                 ),
-                if (settings.linkDebugOverlay) const LinkDebugOverlay(),
               ],
             ),
           ),
-        );
+          if (settings.linkDebugOverlay) const LinkDebugOverlay(),
+        ],
+      ),
+    );
       },
     );
   }
