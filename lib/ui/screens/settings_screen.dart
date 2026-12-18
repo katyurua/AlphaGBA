@@ -251,6 +251,14 @@ class SettingsScreen extends StatelessWidget {
               const Divider(height: 1),
               _SectionHeader(title: l10n.sectionVideo),
               SwitchListTile(
+                secondary: const Icon(Icons.bug_report_rounded),
+                title: Text(l10n.linkDebugOverlayTitle),
+                subtitle: Text(l10n.linkDebugOverlayDesc),
+                value: settings.linkDebugOverlay,
+                onChanged: (v) =>
+                    settingsService.update(settings.copyWith(linkDebugOverlay: v)),
+              ),
+              SwitchListTile(
                 secondary: const Icon(Icons.monitor_heart_rounded),
                 title: Text(l10n.showFps),
                 value: settings.showFps,

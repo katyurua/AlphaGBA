@@ -70,4 +70,56 @@ class NativeBridge {
     if (!Platform.isAndroid) return;
     await methodChannel.invokeMethod<void>('clearLogs');
   }
+
+  Future<bool> lanHost({int port = 45678}) async {
+    if (!Platform.isAndroid) return false;
+    final ok = await methodChannel.invokeMethod<bool>('lanHost', {'port': port});
+    return ok ?? false;
+  }
+
+  Future<bool> lanConnect({required String hostIp, int port = 45678}) async {
+    if (!Platform.isAndroid) return false;
+    final ok = await methodChannel.invokeMethod<bool>(
+      'lanConnect',
+      {'hostIp': hostIp, 'port': port},
+    );
+    return ok ?? false;
+  }
+
+  Future<void> lanStop() async {
+    if (!Platform.isAndroid) return;
+    await methodChannel.invokeMethod<void>('lanStop');
+  }
+
+  Future<Map<String, int>> lanGetStatus() async {
+    if (!Platform.isAndroid) {
+      return const {
+        'state': 0,
+        'role': 0,
+        'rttMs': -1,
+        'txCount': 0,
+        'rxCount': 0,
+        'port': 45678,
+      };
+    }
+    final map = await methodChannel.invokeMapMethod<String, dynamic>('lanGetStatus');
+    return {
+      'state': (map?['state'] as int?) ?? 0,
+      'role': (map?['role'] as int?) ?? 0,
+      'rttMs': (map?['rttMs'] as int?) ?? -1,
+      'txCount': (map?['txCount'] as int?) ?? 0,
+      'rxCount': (map?['rxCount'] as int?) ?? 0,
+      'port': (map?['port'] as int?) ?? 45678,
+    };
+  }
+
+  Future<String> getLocalIp() async {
+    if (!Platform.isAndroid) return '';
+    return await methodChannel.invokeMethod<String>('getLocalIp') ?? '';
+  }
+
+  Future<String> getLinkDebugInfo() async {
+    if (!Platform.isAndroid) return '{}';
+    return await methodChannel.invokeMethod<String>('getLinkDebugInfo') ?? '{}';
+  }
 }

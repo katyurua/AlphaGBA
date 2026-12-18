@@ -98,6 +98,7 @@ class EmulatorSettings {
   final int autoSaveIntervalSec; // 0 (off), 15, 30, 60
   final bool autoSaveLoadState; // manual toggle, default false
   final bool experimentalDualScreen; // experimental dual-screen link mode
+  final bool linkDebugOverlay; // show floating link-play debug overlay
 
   const EmulatorSettings({
     this.localeCode,
@@ -127,6 +128,7 @@ class EmulatorSettings {
     this.autoSaveIntervalSec = 30,
     this.autoSaveLoadState = false,
     this.experimentalDualScreen = false,
+    this.linkDebugOverlay = false,
   });
 
   ControlPlacement placementFor(String key) =>
@@ -161,6 +163,7 @@ class EmulatorSettings {
     int? autoSaveIntervalSec,
     bool? autoSaveLoadState,
     bool? experimentalDualScreen,
+    bool? linkDebugOverlay,
   }) {
     return EmulatorSettings(
       localeCode: clearLocale ? null : (localeCode ?? this.localeCode),
@@ -194,6 +197,7 @@ class EmulatorSettings {
       autoSaveLoadState: autoSaveLoadState ?? this.autoSaveLoadState,
       experimentalDualScreen:
           experimentalDualScreen ?? this.experimentalDualScreen,
+      linkDebugOverlay: linkDebugOverlay ?? this.linkDebugOverlay,
     );
   }
 
@@ -239,6 +243,7 @@ class EmulatorSettings {
         'autoSaveIntervalSec': autoSaveIntervalSec,
         'autoSaveLoadState': autoSaveLoadState,
         'experimentalDualScreen': experimentalDualScreen,
+        'linkDebugOverlay': linkDebugOverlay,
       };
 
   factory EmulatorSettings.fromJson(Map<String, dynamic> json) {
@@ -293,6 +298,7 @@ class EmulatorSettings {
       autoSaveLoadState: json['autoSaveLoadState'] as bool? ?? false,
       experimentalDualScreen:
           json['experimentalDualScreen'] as bool? ?? false,
+      linkDebugOverlay: json['linkDebugOverlay'] as bool? ?? false,
     );
   }
 }

@@ -230,5 +230,22 @@
   "dualActiveTop": "控制中：上屏 P1",
   "dualActiveBottom": "控制中：下屏 P2",
   "dualLinkConnected": "同机联机已连接",
-  "dualModeBanner": "双屏双开联机已开启 · 点击任意游戏选择上下屏组合"
+    "dualModeBanner": "双屏双开联机已开启 · 点击任意游戏选择上下屏组合",
+  "lanLinkTitle": "局域网联机 (GBA)",
+  "lanLocalIp": "本机局域网 IP",
+  "lanCreateRoom": "创建房间 (P1)",
+  "lanJoinByIp": "通过 IP 加入 (P2)",
+  "lanConnect": "连接",
+  "lanDisconnect": "断开联机",
+  "lanHostIpHint": "例如 192.168.1.10",
+  "lanNearbyRooms": "附近房间 (自动发现)",
+  "lanNoRoomsFound": "暂未发现房间，请确认在同一 Wi-Fi 或热点下，也可手动输入 IP",
+  "lanStateIdle": "未连接",
+  "lanStateHosting": "等待玩家加入…",
+  "lanStateConnecting": "正在连接房主…",
+  "lanStateConnected": "已连接",
+  "lanStateError": "连接失败或已断开",
+  "lanOnlyGbaHint": "提示：当前跨设备局域网联机仅支持 GBA 多机通信 (SIO_MULTI)。",
+  "linkDebugOverlayTitle": "联机调试悬浮窗",
+  "linkDebugOverlayDesc": "在画面上显示可拖动的半透明调试层，实时查看各实例寄存器与中间层联机数据。"
 }

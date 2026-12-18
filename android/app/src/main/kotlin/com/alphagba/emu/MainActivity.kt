@@ -9,6 +9,8 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
 import java.io.File
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -95,6 +97,11 @@ class MainActivity : FlutterActivity() {
     private external fun nativeSetLogPath(path: String)
     private external fun nativeGetLogs(): String
     private external fun nativeClearLogs()
+    private external fun nativeLanHost(port: Int): Boolean
+    private external fun nativeLanConnect(hostIp: String, port: Int): Boolean
+    private external fun nativeLanStop()
+    private external fun nativeLanGetStatus(): IntArray
+    private external fun nativeGetLinkDebugInfo(): String
     private external fun nativeExtractArchive(archivePath: String, destDir: String): Array<String>
     private external fun nativeApplyCoreOptions(
         interframeBlending: Boolean,
@@ -370,6 +377,44 @@ class MainActivity : FlutterActivity() {
                         )
                         result.success(null)
                     }
+                    "lanHost" -> {
+                        val port = call.argument<Int>("port") ?: 45678
+                        nativeExecutor.execute {
+                            val ok = nativeLanHost(port)
+                            mainHandler.post { result.success(ok) }
+                        }
+                    }
+                    "lanConnect" -> {
+                        val hostIp = call.argument<String>("hostIp") ?: ""
+                        val port = call.argument<Int>("port") ?: 45678
+                        nativeExecutor.execute {
+                            val ok = nativeLanConnect(hostIp, port)
+                            mainHandler.post { result.success(ok) }
+                        }
+                    }
+                    "lanStop" -> {
+                        nativeExecutor.execute {
+                            nativeLanStop()
+                            mainHandler.post { result.success(null) }
+                        }
+                    }
+                    "lanGetStatus" -> {
+                        val st = nativeLanGetStatus()
+                        result.success(mapOf(
+                            "state" to (if (st.size >= 6) st[0] else 0),
+                            "role" to (if (st.size >= 6) st[1] else 0),
+                            "rttMs" to (if (st.size >= 6) st[2] else -1),
+                            "txCount" to (if (st.size >= 6) st[3] else 0),
+                            "rxCount" to (if (st.size >= 6) st[4] else 0),
+                            "port" to (if (st.size >= 6) st[5] else 45678),
+                        ))
+                    }
+                    "getLinkDebugInfo" -> {
+                        result.success(nativeGetLinkDebugInfo())
+                    }
+                    "getLocalIp" -> {
+                        result.success(findLocalLanIp())
+                    }
                     "clearLogs" -> {
                         nativeClearLogs()
                         result.success(null)
@@ -417,8 +462,34 @@ class MainActivity : FlutterActivity() {
         metricsRunnable = null
     }
 
+    private fun findLocalLanIp(): String {
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return ""
+            var fallback = ""
+            while (interfaces.hasMoreElements()) {
+                val nif = interfaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (nif.name.startsWith("wlan") || nif.name.startsWith("eth") || nif.name.startsWith("ap")) {
+                            return ip
+                        }
+                        if (fallback.isEmpty()) fallback = ip
+                    }
+                }
+            }
+            return fallback
+        } catch (_: Exception) {
+            return ""
+        }
+    }
+
     override fun onDestroy() {
         stopMetricsTimer()
+        nativeLanStop()
         nativeSetSurface(null, 0, 0)
         surfaceProducer?.release()
         surfaceProducer = null

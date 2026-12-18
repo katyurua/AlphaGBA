@@ -230,5 +230,22 @@
   "dualActiveTop": "Active: Top P1",
   "dualActiveBottom": "Active: Bottom P2",
   "dualLinkConnected": "Link Cable Active",
-  "dualModeBanner": "Dual-Screen Link Mode ON · Tap any game to pair Top & Bottom"
+    "dualModeBanner": "Dual-Screen Link Mode ON · Tap any game to pair Top & Bottom",
+  "lanLinkTitle": "LAN Link Play (GBA)",
+  "lanLocalIp": "Local LAN IP",
+  "lanCreateRoom": "Host Room (P1)",
+  "lanJoinByIp": "Join by IP (P2)",
+  "lanConnect": "Connect",
+  "lanDisconnect": "Disconnect",
+  "lanHostIpHint": "e.g. 192.168.1.10",
+  "lanNearbyRooms": "Nearby Rooms (Auto Discovery)",
+  "lanNoRoomsFound": "No rooms found yet. Make sure both devices are on the same Wi-Fi/hotspot, or enter IP manually.",
+  "lanStateIdle": "Disconnected",
+  "lanStateHosting": "Waiting for player...",
+  "lanStateConnecting": "Connecting to host...",
+  "lanStateConnected": "Connected",
+  "lanStateError": "Connection failed or dropped",
+  "lanOnlyGbaHint": "Note: Cross-device LAN link currently supports GBA SIO_MULTI mode.",
+  "linkDebugOverlayTitle": "Link Debug Overlay",
+  "linkDebugOverlayDesc": "Show a draggable overlay displaying per-instance SIO registers and middleman link-play data."
 }

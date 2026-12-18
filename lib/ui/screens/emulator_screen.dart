@@ -14,11 +14,14 @@ import '../../core/models/emulator_settings.dart';
 import '../../core/models/rom_entry.dart';
 import '../../core/services/cheat_storage_service.dart';
 import '../../core/services/debug_log_service.dart';
+import '../../core/services/lan_discovery_service.dart';
+import '../../platform/android/native_bridge.dart';
 import '../../core/services/library_service.dart';
 import '../../core/services/settings_service.dart';
 import '../../l10n/app_localizations.dart';
 import '../theme/controller_skins.dart';
 import '../widgets/virtual_controller.dart';
+import '../widgets/link_debug_overlay.dart';
 import 'settings_screen.dart';
 import '../widgets/app_toast.dart';
 
@@ -52,6 +55,10 @@ class _EmulatorScreenState extends State<EmulatorScreen>
   String? _selectedControlKey;
   Timer? _autoSaveTimer;
   List<CheatCode> _cheats = [];
+  final NativeBridge _lanBridge = NativeBridge();
+  final LanDiscoveryService _lanDiscovery = LanDiscoveryService();
+  Timer? _lanStatusTimer;
+  int _lanState = 0;
 
   @override
   void initState() {
@@ -93,6 +100,11 @@ class _EmulatorScreenState extends State<EmulatorScreen>
 
   void _resetAutoSaveTimer() {
     _autoSaveTimer?.cancel();
+    _lanStatusTimer?.cancel();
+    _lanDiscovery.dispose();
+    if (_lanState != 0) {
+      _lanBridge.lanStop();
+    }
     final sec = widget.settingsService.notifier.value.autoSaveIntervalSec;
     if (sec > 0) {
       _autoSaveTimer = Timer.periodic(
@@ -350,6 +362,289 @@ class _EmulatorScreenState extends State<EmulatorScreen>
     if (!mounted) return;
     showAppNotice(context, l10n.importSavSuccess);
     await _startEmulator();
+  }
+
+  void _startLanStatusPolling() {
+    _lanStatusTimer?.cancel();
+    _lanStatusTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+      final st = await _lanBridge.lanGetStatus();
+      final nextState = st['state'] ?? 0;
+      if (mounted && nextState != _lanState) {
+        setState(() => _lanState = nextState);
+      }
+      if (nextState == 0 || nextState == 4) {
+        _lanDiscovery.stopBroadcasting();
+      }
+    });
+  }
+
+  Future<void> _openLanLinkSheet() async {
+    final l10n = AppLocalizations.of(context)!;
+    final localIp = await _lanBridge.getLocalIp();
+    final ipCtrl = TextEditingController();
+    Map<String, int> status = await _lanBridge.lanGetStatus();
+    if (!mounted) {
+      ipCtrl.dispose();
+      return;
+    }
+
+    await _lanDiscovery.startListening(excludeLocalIp: localIp);
+
+    Timer? sheetPoll;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        showDragHandle: true,
+        builder: (sheetCtx) {
+          return StatefulBuilder(
+            builder: (ctx, setSheetState) {
+              sheetPoll ??= Timer.periodic(const Duration(milliseconds: 700), (_) async {
+                final latest = await _lanBridge.lanGetStatus();
+                status = latest;
+                final nextState = latest['state'] ?? 0;
+                if (mounted && nextState != _lanState) {
+                  setState(() => _lanState = nextState);
+                }
+                if (ctx.mounted) {
+                  setSheetState(() {});
+                }
+              });
+
+              final state = status['state'] ?? 0;
+              final role = status['role'] ?? 0;
+              final rttMs = status['rttMs'] ?? -1;
+              final txCount = status['txCount'] ?? 0;
+              final rxCount = status['rxCount'] ?? 0;
+              final port = status['port'] ?? 45678;
+
+              String stateLabel;
+              Color stateColor;
+              switch (state) {
+                case 1:
+                  stateLabel = l10n.lanStateHosting;
+                  stateColor = Colors.amber;
+                case 2:
+                  stateLabel = l10n.lanStateConnecting;
+                  stateColor = Colors.amber;
+                case 3:
+                  stateLabel = '${l10n.lanStateConnected} (${role == 0 ? 'P1' : 'P2'})';
+                  stateColor = Colors.green;
+                case 4:
+                  stateLabel = l10n.lanStateError;
+                  stateColor = Colors.redAccent;
+                default:
+                  stateLabel = l10n.lanStateIdle;
+                  stateColor = Colors.grey;
+              }
+
+              return SafeArea(
+                child: Padding(
+                  padding: EdgeInsets.only(
+                    left: 16,
+                    right: 16,
+                    bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.wifi_tethering_rounded, color: stateColor),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              l10n.lanLinkTitle,
+                              style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                            ),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: stateColor.withValues(alpha: 0.16),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              stateLabel,
+                              style: TextStyle(
+                                color: stateColor,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        l10n.lanOnlyGbaHint,
+                        style: Theme.of(ctx).textTheme.bodySmall,
+                      ),
+                      const SizedBox(height: 12),
+                      if (localIp.isNotEmpty)
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: Theme.of(ctx).colorScheme.surfaceContainerHighest,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Row(
+                            children: [
+                              Text('${l10n.lanLocalIp}: ', style: const TextStyle(fontSize: 12)),
+                              SelectableText(
+                                '$localIp:$port',
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      if (state == 3) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          'RTT: ${rttMs >= 0 ? '${rttMs} ms' : '--'}  ·  TX: $txCount  ·  RX: $rxCount',
+                          style: Theme.of(ctx).textTheme.bodySmall,
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+                      if (state == 0 || state == 4) ...[
+                        FilledButton.icon(
+                          icon: const Icon(Icons.podcasts_rounded),
+                          label: Text(l10n.lanCreateRoom),
+                          onPressed: () async {
+                            final ok = await _lanBridge.lanHost(port: 45678);
+                            if (ok) {
+                              await _lanDiscovery.startBroadcasting(
+                                tcpPort: 45678,
+                                romName: widget.rom.title,
+                              );
+                              _startLanStatusPolling();
+                            }
+                            final latest = await _lanBridge.lanGetStatus();
+                            status = latest;
+                            if (mounted) setState(() => _lanState = latest['state'] ?? 0);
+                            if (ctx.mounted) setSheetState(() {});
+                          },
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          l10n.lanNearbyRooms,
+                          style: Theme.of(ctx).textTheme.labelLarge,
+                        ),
+                        const SizedBox(height: 6),
+                        StreamBuilder<List<LanRoomInfo>>(
+                          stream: _lanDiscovery.roomsStream,
+                          builder: (_, snap) {
+                            final rooms = snap.data ?? const [];
+                            if (rooms.isEmpty) {
+                              return Padding(
+                                padding: const EdgeInsets.symmetric(vertical: 8),
+                                child: Text(
+                                  l10n.lanNoRoomsFound,
+                                  style: Theme.of(ctx).textTheme.bodySmall,
+                                ),
+                              );
+                            }
+                            return Column(
+                              children: rooms.map((r) {
+                                return Card(
+                                  margin: const EdgeInsets.only(bottom: 6),
+                                  child: ListTile(
+                                    dense: true,
+                                    leading: const Icon(Icons.videogame_asset_rounded),
+                                    title: Text(r.romName),
+                                    subtitle: Text('${r.hostIp}:${r.port}'),
+                                    trailing: FilledButton.tonal(
+                                      onPressed: () async {
+                                        await _lanBridge.lanConnect(
+                                          hostIp: r.hostIp,
+                                          port: r.port,
+                                        );
+                                        _startLanStatusPolling();
+                                        final latest = await _lanBridge.lanGetStatus();
+                                        status = latest;
+                                        if (mounted) setState(() => _lanState = latest['state'] ?? 0);
+                                        if (ctx.mounted) setSheetState(() {});
+                                      },
+                                      child: Text(l10n.lanConnect),
+                                    ),
+                                  ),
+                                );
+                              }).toList(),
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: ipCtrl,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  labelText: l10n.lanJoinByIp,
+                                  hintText: l10n.lanHostIpHint,
+                                  border: const OutlineInputBorder(),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            FilledButton(
+                              onPressed: () async {
+                                final raw = ipCtrl.text.trim();
+                                if (raw.isEmpty) return;
+                                final parts = raw.split(':');
+                                final hostIp = parts[0].trim();
+                                final targetPort = parts.length > 1
+                                    ? (int.tryParse(parts[1].trim()) ?? 45678)
+                                    : 45678;
+                                await _lanBridge.lanConnect(
+                                  hostIp: hostIp,
+                                  port: targetPort,
+                                );
+                                _startLanStatusPolling();
+                                final latest = await _lanBridge.lanGetStatus();
+                                status = latest;
+                                if (mounted) setState(() => _lanState = latest['state'] ?? 0);
+                                if (ctx.mounted) setSheetState(() {});
+                              },
+                              child: Text(l10n.lanConnect),
+                            ),
+                          ],
+                        ),
+                      ] else ...[
+                        OutlinedButton.icon(
+                          icon: const Icon(Icons.link_off_rounded),
+                          label: Text(l10n.lanDisconnect),
+                          onPressed: () async {
+                            _lanDiscovery.stopBroadcasting();
+                            await _lanBridge.lanStop();
+                            _lanStatusTimer?.cancel();
+                            final latest = await _lanBridge.lanGetStatus();
+                            status = latest;
+                            if (mounted) setState(() => _lanState = 0);
+                            if (ctx.mounted) setSheetState(() {});
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      );
+    } finally {
+      sheetPoll?.cancel();
+      _lanDiscovery.stopListening();
+      ipCtrl.dispose();
+    }
   }
 
   Future<void> _openSaveStatesSheet() async {
@@ -665,6 +960,8 @@ class _EmulatorScreenState extends State<EmulatorScreen>
           onToggleOrientation: () => _toggleOrientation(isLandscape),
           onTogglePause: _togglePause,
           onEditLayout: () => _enterLayoutEditor(isLandscape),
+          lanState: _lanState,
+          onLanLink: _openLanLinkSheet,
           onSaveStates: _openSaveStatesSheet,
           onCheats: _openCheatsSheet,
           onSettings: () async {
@@ -688,8 +985,10 @@ class _EmulatorScreenState extends State<EmulatorScreen>
           onKeyEvent: _handleKeyEvent,
           child: Scaffold(
             backgroundColor: palette.shellBackground,
-            body: SafeArea(
-              child: isLandscape
+            body: Stack(
+              children: [
+                SafeArea(
+                  child: isLandscape
                   ? Column(
                       children: [
                         if (!_editingLayout) hudBar,
@@ -901,6 +1200,9 @@ class _EmulatorScreenState extends State<EmulatorScreen>
                         ),
                       ],
                     ),
+                ),
+                if (settings.linkDebugOverlay) const LinkDebugOverlay(),
+              ],
             ),
           ),
         );
@@ -984,6 +1286,8 @@ class _QuickHudBar extends StatelessWidget {
   final VoidCallback onToggleOrientation;
   final VoidCallback onTogglePause;
   final VoidCallback onEditLayout;
+  final int lanState;
+  final VoidCallback onLanLink;
   final VoidCallback onSaveStates;
   final VoidCallback onCheats;
   final VoidCallback onSettings;
@@ -998,6 +1302,8 @@ class _QuickHudBar extends StatelessWidget {
     required this.onToggleOrientation,
     required this.onTogglePause,
     required this.onEditLayout,
+    required this.lanState,
+    required this.onLanLink,
     required this.onSaveStates,
     required this.onCheats,
     required this.onSettings,
@@ -1078,6 +1384,20 @@ class _QuickHudBar extends StatelessWidget {
             visualDensity: density,
             tooltip: l10n.editLayout,
             onPressed: onEditLayout,
+          ),
+          IconButton(
+            icon: Icon(
+              Icons.wifi_tethering_rounded,
+              color: lanState == 3
+                  ? Colors.greenAccent
+                  : (lanState == 1 || lanState == 2)
+                      ? Colors.amberAccent
+                      : Colors.white,
+            ),
+            iconSize: iconSize,
+            visualDensity: density,
+            tooltip: l10n.lanLinkTitle,
+            onPressed: onLanLink,
           ),
           IconButton(
             icon: const Icon(Icons.save_rounded, color: Colors.white),

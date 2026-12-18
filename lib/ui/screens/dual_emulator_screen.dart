@@ -14,6 +14,7 @@ import '../../platform/android/native_bridge.dart';
 import '../theme/controller_skins.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/virtual_controller.dart';
+import '../widgets/link_debug_overlay.dart';
 
 class _DualSlotInputAdapter implements EmulatorInput {
   final NativeBridge bridge;
@@ -527,6 +528,7 @@ class _DualEmulatorScreenState extends State<DualEmulatorScreen>
                     ],
                   ),
                 ),
+                if (settings.linkDebugOverlay) const LinkDebugOverlay(),
               ],
             ),
           ),
