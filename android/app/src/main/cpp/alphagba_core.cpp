@@ -491,6 +491,8 @@ struct VbamLinkBroker {
     std::atomic<uint16_t> cachedSendAtomic[2]{{0}, {0}};
     std::atomic<uint16_t> cachedSiocntAtomic[2]{{0}, {0}};
     std::atomic<int> queueSizeAtomic[2]{{0}, {0}};
+    std::atomic<uint64_t> postDelivTicksAtomic[2]{{0}, {0}};
+    std::atomic<bool> postDelivWaiting[2]{{false}, {false}};
     int updateTickAccum[2] = {0, 0};
     std::deque<VbamPendingXfer> queue[2];
 };
@@ -575,6 +577,8 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
             g_vbamBroker.queue[0].push_back({true, 256, m0, m1, c0Out, irq0, xferNo});
             g_vbamBroker.queue[1].push_back({true, 1,   m0, m1, c1Out, irq1, xferNo});
             g_vbamBroker.postDelivTicks[1] = 0;
+            g_vbamBroker.postDelivTicksAtomic[1].store(0, std::memory_order_release);
+            g_vbamBroker.postDelivWaiting[1].store(true, std::memory_order_release);
 
             if (g_vbamBroker.queue[1].size() > 64) {
                 g_vbamBroker.queue[1].pop_front();
@@ -614,11 +618,13 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
 
     if (waitForSlave) {
         std::unique_lock<std::mutex> lock(g_vbamBroker.mutex);
-        // Wait up to 2ms for Slave to consume the queued packet (avoids dropping burst words
-        // while staying lock-free/fast when no transfer is queued).
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(2000);
+        // Restore 0258 handshake: wait until Slave consumes packet AND runs 4096 ticks (~244us GBA time)
+        // so its Serial IRQ handler loads the next SIOMLT_SEND word before Master starts the next transfer.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
         g_vbamBroker.cv.wait_until(lock, deadline, [xferNo]() {
-            return !g_vbamBroker.active || g_vbamBroker.deliveredCount[1] >= xferNo;
+            return !g_vbamBroker.active ||
+                   (g_vbamBroker.deliveredCount[1] >= xferNo &&
+                    g_vbamBroker.postDelivTicksAtomic[1].load(std::memory_order_acquire) >= 4096);
         });
     }
 }
@@ -639,8 +645,27 @@ static void vbamLinkOnUpdate(int slotId, int ticks) {
     const int stepTicks = (ticks > 0) ? ticks : 1;
 
     // Lock-free fast path: when this slot has no queued transfer, DO NOT acquire
-    // the global mutex on every LinkUpdate() call (eliminates 14fps lock contention).
+    // the global mutex on every LinkUpdate() call (keeps 60fps with zero lock contention).
     if (g_vbamBroker.queueSizeAtomic[id].load(std::memory_order_acquire) == 0) {
+        if (id == 1 && g_vbamBroker.postDelivWaiting[1].load(std::memory_order_acquire)) {
+            const uint64_t pt = g_vbamBroker.postDelivTicksAtomic[1].fetch_add(
+                static_cast<uint64_t>(stepTicks), std::memory_order_relaxed) + static_cast<uint64_t>(stepTicks);
+            if (pt >= 4096) {
+                g_vbamBroker.postDelivWaiting[1].store(false, std::memory_order_release);
+                if (g_rt.slots[1].vbam.linkReadIo_) {
+                    const uint16_t sc = g_rt.slots[1].vbam.linkReadIo_(0x128);
+                    const uint16_t snd = g_rt.slots[1].vbam.linkReadIo_(0x12A);
+                    g_vbamBroker.cachedSiocntAtomic[1].store(sc, std::memory_order_release);
+                    g_vbamBroker.cachedSendAtomic[1].store(snd, std::memory_order_release);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(g_vbamBroker.mutex);
+                    g_vbamBroker.postDelivTicks[1] = pt;
+                    g_vbamBroker.cv.notify_all();
+                }
+            }
+            return;
+        }
         g_vbamBroker.updateTickAccum[id] += stepTicks;
         if (g_vbamBroker.updateTickAccum[id] >= 2048) {
             g_vbamBroker.updateTickAccum[id] = 0;
@@ -682,10 +707,11 @@ static void vbamLinkOnUpdate(int slotId, int ticks) {
                 g_vbamBroker.lastSiocnt[id] = deliver.siocntOut;
                 g_vbamBroker.deliveredCount[id]++;
                 g_vbamBroker.postDelivTicks[id] = 0;
+                g_vbamBroker.postDelivTicksAtomic[id].store(0, std::memory_order_release);
+                if (id == 1) {
+                    g_vbamBroker.postDelivWaiting[1].store(true, std::memory_order_release);
+                }
             }
-        }
-        if (shouldDeliver && id == 1) {
-            g_vbamBroker.cv.notify_all();
         }
     }
 
@@ -727,6 +753,10 @@ static void attachVbamLinkBridge() {
     g_vbamBroker.cachedSiocntAtomic[1].store(0, std::memory_order_relaxed);
     g_vbamBroker.queueSizeAtomic[0].store(0, std::memory_order_relaxed);
     g_vbamBroker.queueSizeAtomic[1].store(0, std::memory_order_relaxed);
+    g_vbamBroker.postDelivTicksAtomic[0].store(0, std::memory_order_relaxed);
+    g_vbamBroker.postDelivTicksAtomic[1].store(0, std::memory_order_relaxed);
+    g_vbamBroker.postDelivWaiting[0].store(false, std::memory_order_relaxed);
+    g_vbamBroker.postDelivWaiting[1].store(false, std::memory_order_relaxed);
     g_vbamBroker.updateTickAccum[0] = g_vbamBroker.updateTickAccum[1] = 0;
     g_vbamBroker.queue[0].clear();
     g_vbamBroker.queue[1].clear();
