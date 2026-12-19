@@ -8,6 +8,16 @@ enum EmulatorCoreType {
       };
 }
 
+enum VbamLinkMode {
+  broker,   // 0258: 2-thread FIFO lockstep broker (default)
+  cableIpc; // 0304: upstream StartCableIPC/UpdateCableIPC shared struct
+
+  String get displayName => switch (this) {
+        VbamLinkMode.broker => 'FIFO 锁步桥接 (默认/0258)',
+        VbamLinkMode.cableIpc => '原生 CableIPC (备选/0304)',
+      };
+}
+
 enum ControllerSkin {
   classicIndigo,
   glacier,
@@ -111,6 +121,7 @@ class EmulatorSettings {
   final bool linkDebugOverlay; // show floating link-play debug overlay
   final EmulatorCoreType singleCore; // default: mgba
   final EmulatorCoreType dualCore; // default: vbam
+  final VbamLinkMode vbamLinkMode; // default: broker (0258)
 
   const EmulatorSettings({
     this.localeCode,
@@ -143,6 +154,7 @@ class EmulatorSettings {
     this.linkDebugOverlay = false,
     this.singleCore = EmulatorCoreType.mgba,
     this.dualCore = EmulatorCoreType.vbam,
+    this.vbamLinkMode = VbamLinkMode.broker,
   });
 
   ControlPlacement placementFor(String key) =>
@@ -180,6 +192,7 @@ class EmulatorSettings {
     bool? linkDebugOverlay,
     EmulatorCoreType? singleCore,
     EmulatorCoreType? dualCore,
+    VbamLinkMode? vbamLinkMode,
   }) {
     return EmulatorSettings(
       localeCode: clearLocale ? null : (localeCode ?? this.localeCode),
@@ -216,6 +229,7 @@ class EmulatorSettings {
       linkDebugOverlay: linkDebugOverlay ?? this.linkDebugOverlay,
       singleCore: singleCore ?? this.singleCore,
       dualCore: dualCore ?? this.dualCore,
+      vbamLinkMode: vbamLinkMode ?? this.vbamLinkMode,
     );
   }
 
@@ -233,6 +247,7 @@ class EmulatorSettings {
         'crispPixelFilter': crispPixelFilter,
         'singleCore': singleCore.name,
         'dualCore': dualCore.name,
+        'vbamLinkMode': vbamLinkMode.name,
       };
 
   Map<String, dynamic> toJson() => {
@@ -266,6 +281,7 @@ class EmulatorSettings {
         'linkDebugOverlay': linkDebugOverlay,
         'singleCore': singleCore.name,
         'dualCore': dualCore.name,
+        'vbamLinkMode': vbamLinkMode.name,
       };
 
   factory EmulatorSettings.fromJson(Map<String, dynamic> json) {
@@ -328,6 +344,10 @@ class EmulatorSettings {
       dualCore: EmulatorCoreType.values.firstWhere(
         (e) => e.name == json['dualCore'],
         orElse: () => EmulatorCoreType.vbam,
+      ),
+      vbamLinkMode: VbamLinkMode.values.firstWhere(
+        (e) => e.name == json['vbamLinkMode'],
+        orElse: () => VbamLinkMode.broker,
       ),
     );
   }

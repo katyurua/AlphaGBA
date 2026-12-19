@@ -443,6 +443,8 @@ struct VbamIpcShared {
     uint16_t lastLoggedM1 = 0xFFFF;
     VbamIpcLogFn logFn = nullptr;
 };
+// 0 = broker (0258 2-thread FIFO lockstep, default), 1 = cableIpc (0304 StartCableIPC/UpdateCableIPC)
+std::atomic<int> g_vbamLinkMode{0};
 VbamIpcShared g_vbamIpc;
 
 static void vbamIpcLogCallback(int slotId,
@@ -548,6 +550,10 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
         if (g_rt.slots[id].vbam.linkSetSiocnt_) {
             g_rt.slots[id].vbam.linkSetSiocnt_(pinned);
         }
+        if (nowMulti && g_rt.slots[id].vbam.linkWriteIo_) {
+            const uint16_t busy = (starting || (pinned & 0x0080u)) ? 1u : 0u;
+            g_rt.slots[id].vbam.linkWriteIo_(0x134, id ? (busy ? 6u : 7u) : (busy ? 2u : 3u));
+        }
 
         if (starting) {
             m0 = myRegs[2];                     // Slot 0 SIOMLT_SEND (fresh on own thread)
@@ -599,10 +605,10 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
 
     if (waitForSlave) {
         std::unique_lock<std::mutex> lock(g_vbamBroker.mutex);
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+        // Short microsecond wait only until Slave consumes packet (prevents 6.5fps stall on timeouts).
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(350);
         g_vbamBroker.cv.wait_until(lock, deadline, [xferNo]() {
-            return !g_vbamBroker.active ||
-                   (g_vbamBroker.deliveredCount[1] >= xferNo && g_vbamBroker.postDelivTicks[1] >= 4096);
+            return !g_vbamBroker.active || g_vbamBroker.deliveredCount[1] >= xferNo;
         });
     }
 }
@@ -648,12 +654,16 @@ static void vbamLinkOnUpdate(int slotId, int ticks) {
                 g_vbamBroker.postDelivTicks[id] = 0;
             }
         }
-        if (id == 1 && g_vbamBroker.postDelivTicks[1] >= 4096) {
+        if (shouldDeliver && id == 1) {
             g_vbamBroker.cv.notify_all();
         }
     }
 
     if (shouldDeliver && g_rt.slots[id].vbam.linkSetMulti_) {
+        // Restore SC/SI high after transfer completion (matches real GBA hardware / gbaLink.cpp).
+        if (g_rt.slots[id].vbam.linkWriteIo_) {
+            g_rt.slots[id].vbam.linkWriteIo_(0x134, id ? 15u : 11u);
+        }
         g_rt.slots[id].vbam.linkSetMulti_(
             deliver.m0, deliver.m1, 0xFFFFu, 0xFFFFu, deliver.siocntOut, deliver.raiseIrq);
         if (deliver.xferNo <= 12 || (deliver.xferNo % 200 == 0)) {
@@ -689,7 +699,7 @@ static void attachVbamLinkBridge() {
         LOGW("[VBA-M Broker] vbam_link_* symbols missing in loaded .so (rebuild with scripts/vbam_patches).");
         return;
     }
-    if (g_rt.slots[0].vbam.hasIpcBridge() && g_rt.slots[1].vbam.hasIpcBridge()) {
+    if (g_vbamLinkMode.load(std::memory_order_relaxed) == 1 && g_rt.slots[0].vbam.hasIpcBridge() && g_rt.slots[1].vbam.hasIpcBridge()) {
         {
             std::lock_guard<std::mutex> ipcLock(g_vbamIpc.mutex);
             g_vbamIpc.active = true;
@@ -2400,8 +2410,12 @@ void emulationLoop(CoreSlot* slot) {
                 const uint64_t otherF = g_rt.slots[otherIdx].frameCounter.load(std::memory_order_relaxed);
                 if (g_rt.slots[otherIdx].running.load(std::memory_order_acquire) &&
                     !g_rt.slots[otherIdx].paused.load(std::memory_order_acquire) &&
-                    myF > otherF + 1) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    myF > otherF + 2) {
+                    std::this_thread::yield();
+                    if (slot->frameCounter.load(std::memory_order_relaxed) >
+                        g_rt.slots[otherIdx].frameCounter.load(std::memory_order_relaxed) + 3) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(500));
+                    }
                     continue;
                 }
             }
@@ -3466,7 +3480,7 @@ std::string buildFullDebugInfoJson() {
         reqCoreSnap = g_lastLoadWasDual.load(std::memory_order_relaxed) ? g_dualCorePref : g_singleCorePref;
         actCoreSnap = g_activeCoreName;
     }
-    append("{\"mode\":\"%s\",\"reqCore\":\"%s\",\"activeCore\":\"%s\",\"vbamReady\":%s,"
+    append("{\"mode\":\"%s\",\"reqCore\":\"%s\",\"activeCore\":\"%s\",\"vbamReady\":%s,\"vbamLinkMode\":\"%s\","
            "\"audioSlot\":%d,\"sr\":%d,\"muted\":%s,\"vol\":%.2f,\"spdSet\":%.2f,\"fsMode\":%d",
            mode, reqCoreSnap.c_str(), actCoreSnap.c_str(),
            g_rt.slots[0].vbam.isLoaded() ? "true" : "false",
@@ -3660,6 +3674,16 @@ Java_com_alphagba_emu_MainActivity_nativeSetCorePreference(
     env->ReleaseStringUTFChars(dualCoreJ, dC);
     LOGI("Core preference updated: single=%s dual=%s",
          g_singleCorePref.c_str(), g_dualCorePref.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_alphagba_emu_MainActivity_nativeSetVbamLinkMode(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jint mode) {
+    const int clamped = (mode == 1) ? 1 : 0;
+    g_vbamLinkMode.store(clamped, std::memory_order_relaxed);
+    LOGI("VBA-M link mode updated: %s (%d)", clamped == 1 ? "cableIpc (0304)" : "broker (0258)", clamped);
 }
 
 extern "C" JNIEXPORT jstring JNICALL

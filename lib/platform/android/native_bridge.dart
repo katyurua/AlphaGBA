@@ -127,4 +127,29 @@ class NativeBridge {
     if (!Platform.isAndroid) return '{}';
     return await methodChannel.invokeMethod<String>('dumpDebugSnapshot') ?? '{}';
   }
+
+  Future<void> setVbamLinkMode(String mode) async {
+    if (!Platform.isAndroid) return;
+    await methodChannel.invokeMethod<void>('setVbamLinkMode', {'mode': mode});
+  }
+
+  Future<Map<String, String>?> getLogDirectory() async {
+    if (!Platform.isAndroid) return null;
+    final raw = await methodChannel.invokeMapMethod<String, String>('getLogDirectory');
+    return raw;
+  }
+
+  Future<Map<String, String>?> pickLogDirectory() async {
+    if (!Platform.isAndroid) return null;
+    final raw = await methodChannel.invokeMapMethod<String, String>('pickLogDirectory');
+    return raw;
+  }
+
+  Future<Map<String, String>> saveLogToDirectory(String content) async {
+    final raw = await methodChannel.invokeMapMethod<String, String>(
+      'saveLogToDirectory',
+      {'content': content},
+    );
+    return raw ?? const <String, String>{};
+  }
 }

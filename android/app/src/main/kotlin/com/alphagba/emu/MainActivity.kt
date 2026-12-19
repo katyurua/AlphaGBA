@@ -1,6 +1,14 @@
 package com.alphagba.emu
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Handler
+import android.provider.DocumentsContract
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import android.os.Looper
 import android.view.Surface
 import io.flutter.embedding.android.FlutterActivity
@@ -104,6 +112,72 @@ class MainActivity : FlutterActivity() {
     private external fun nativeGetLinkDebugInfo(): String
     private external fun nativeDumpDebugSnapshot(): String
     private external fun nativeSetCorePreference(singleCore: String, dualCore: String)
+    private external fun nativeSetVbamLinkMode(mode: Int)
+
+    private val reqPickLogDir = 4109
+    private val prefsName = "alphagba_prefs"
+    private val keyLogTreeUri = "debug_log_tree_uri"
+    private var pendingLogDirResult: MethodChannel.Result? = null
+
+    private fun extractTreeDisplayName(uri: Uri): String {
+        val docId = try {
+            DocumentsContract.getTreeDocumentId(uri)
+        } catch (_: Exception) {
+            uri.lastPathSegment ?: uri.toString()
+        }
+        return docId.substringAfterLast(':').ifBlank { docId }
+    }
+
+    private fun getSavedLogDirInfo(): Map<String, String>? {
+        val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val raw = prefs.getString(keyLogTreeUri, null) ?: return null
+        val uri = Uri.parse(raw)
+        val hasPerm = contentResolver.persistedUriPermissions.any {
+            it.uri == uri && it.isWritePermission
+        }
+        if (!hasPerm) return null
+        return mapOf("uri" to raw, "name" to extractTreeDisplayName(uri))
+    }
+
+    private fun saveLogContentToTree(treeUri: Uri, content: String): Map<String, String> {
+        val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val fileName = "alphagba_log_${stamp}.txt"
+        val docUri = DocumentsContract.createDocument(contentResolver, parentDocUri, "text/plain", fileName)
+            ?: throw IllegalStateException("DocumentsContract.createDocument returned null")
+        contentResolver.openOutputStream(docUri, "w")?.use { out ->
+            out.write(content.toByteArray(Charsets.UTF_8))
+            out.flush()
+        } ?: throw IllegalStateException("Failed to open output stream for $docUri")
+        return mapOf("fileName" to fileName, "uri" to docUri.toString(), "dirName" to extractTreeDisplayName(treeUri))
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == reqPickLogDir) {
+            val cb = pendingLogDirResult
+            pendingLogDirResult = null
+            if (resultCode == Activity.RESULT_OK && data?.data != null) {
+                val uri = data.data!!
+                val flags = data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        if (flags != 0) flags else (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                    )
+                } catch (_: Exception) {
+                }
+                getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(keyLogTreeUri, uri.toString())
+                    .apply()
+                cb?.success(mapOf("uri" to uri.toString(), "name" to extractTreeDisplayName(uri)))
+            } else {
+                cb?.success(null)
+            }
+        }
+    }
     private external fun nativeGetActiveCoreInfo(): String
     private external fun nativeExtractArchive(archivePath: String, destDir: String): Array<String>
     private external fun nativeApplyCoreOptions(
@@ -369,6 +443,8 @@ class MainActivity : FlutterActivity() {
                             call.argument<String>("singleCore") ?: "mgba",
                             call.argument<String>("dualCore") ?: "vbam"
                         )
+                        val linkModeStr = call.argument<String>("vbamLinkMode") ?: "broker"
+                        nativeSetVbamLinkMode(if (linkModeStr == "cableIpc") 1 else 0)
                         nativeApplyCoreOptions(
                             call.argument<Boolean>("interframeBlending") ?: false,
                             call.argument<Int>("frameskip") ?: 0,
@@ -433,6 +509,48 @@ class MainActivity : FlutterActivity() {
                     }
                     "getLocalIp" -> {
                         result.success(findLocalLanIp())
+                    }
+                    "setVbamLinkMode" -> {
+                        val modeStr = call.argument<String>("mode") ?: "broker"
+                        nativeSetVbamLinkMode(if (modeStr == "cableIpc") 1 else 0)
+                        result.success(null)
+                    }
+                    "getLogDirectory" -> {
+                        result.success(getSavedLogDirInfo())
+                    }
+                    "pickLogDirectory" -> {
+                        if (pendingLogDirResult != null) {
+                            result.error("BUSY", "Directory picker already open", null)
+                            return@setMethodCallHandler
+                        }
+                        pendingLogDirResult = result
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                            addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                            )
+                        }
+                        startActivityForResult(intent, reqPickLogDir)
+                    }
+                    "saveLogToDirectory" -> {
+                        val content = call.argument<String>("content") ?: ""
+                        val saved = getSavedLogDirInfo()
+                        if (saved == null) {
+                            result.error("NO_DIRECTORY", "No persistent log directory configured", null)
+                            return@setMethodCallHandler
+                        }
+                        val treeUri = Uri.parse(saved["uri"]!!)
+                        nativeExecutor.execute {
+                            try {
+                                val out = saveLogContentToTree(treeUri, content)
+                                mainHandler.post { result.success(out) }
+                            } catch (e: Exception) {
+                                mainHandler.post {
+                                    result.error("SAVE_FAILED", e.message ?: "Failed to save log", null)
+                                }
+                            }
+                        }
                     }
                     "clearLogs" -> {
                         nativeClearLogs()

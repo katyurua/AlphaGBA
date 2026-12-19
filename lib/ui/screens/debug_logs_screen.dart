@@ -27,12 +27,70 @@ class _DebugLogsScreenState extends State<DebugLogsScreen> {
   List<DebugLogEntry> _entries = const <DebugLogEntry>[];
   Timer? _refreshTimer;
   bool _refreshing = false;
+  bool _saving = false;
+  String? _logDirName;
 
   @override
   void initState() {
     super.initState();
+    _loadSavedDir();
     _refresh();
     _refreshTimer = Timer.periodic(_refreshInterval, (_) => _refresh());
+  }
+
+  Future<void> _loadSavedDir() async {
+    final info = await NativeBridge().getLogDirectory();
+    if (!mounted) return;
+    setState(() => _logDirName = info?['name']);
+  }
+
+  Future<bool> _pickLogDirectory() async {
+    final picked = await NativeBridge().pickLogDirectory();
+    if (!mounted) return false;
+    if (picked == null) return false;
+    setState(() => _logDirName = picked['name']);
+    showAppNotice(context, '已设置日志保存目录：${picked['name']}');
+    return true;
+  }
+
+  Future<void> _saveLogsToDirectory() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      // Ensure a persistent directory is chosen once.
+      var dirInfo = await NativeBridge().getLogDirectory();
+      if (dirInfo == null) {
+        final ok = await _pickLogDirectory();
+        if (!ok) return;
+        dirInfo = await NativeBridge().getLogDirectory();
+        if (dirInfo == null) return;
+      }
+
+      // Collect latest full logs before saving.
+      final entries = await _service.collectEntries();
+      final text = entries.map((e) => e.format()).join('
+');
+      final saved = await NativeBridge().saveLogToDirectory(text);
+      if (!mounted) return;
+      final fileName = saved['fileName'] ?? 'alphagba_log.txt';
+      final dirName = saved['dirName'] ?? _logDirName ?? '';
+      showAppNotice(context, '已保存：$fileName${dirName.isNotEmpty ? '（$dirName）' : ''}');
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      if (e.code == 'NO_DIRECTORY' || e.code == 'PERMISSION_LOST') {
+        final ok = await _pickLogDirectory();
+        if (ok) {
+          await _saveLogsToDirectory();
+        }
+      } else {
+        showAppNotice(context, '保存失败：${e.message ?? e.code}');
+      }
+    } catch (e) {
+      if (!mounted) return;
+      showAppNotice(context, '保存失败：$e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   @override
@@ -124,6 +182,26 @@ class _DebugLogsScreenState extends State<DebugLogsScreen> {
             tooltip: l10n.debugLogsRefresh,
             icon: const Icon(Icons.refresh_rounded),
             onPressed: _refresh,
+          ),
+          IconButton(
+            tooltip: _logDirName == null
+                ? '保存日志（首次选择目录）'
+                : '保存到：$_logDirName',
+            icon: _saving
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.save_alt_rounded),
+            onPressed: _saving ? null : _saveLogsToDirectory,
+          ),
+          IconButton(
+            tooltip: _logDirName == null
+                ? '选择日志保存目录'
+                : '更改日志目录（当前：$_logDirName）',
+            icon: const Icon(Icons.folder_open_rounded),
+            onPressed: _pickLogDirectory,
           ),
           IconButton(
             tooltip: l10n.debugLogsCopy,

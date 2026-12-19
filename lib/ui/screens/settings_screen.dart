@@ -288,6 +288,34 @@ class SettingsScreen extends StatelessWidget {
                   },
                 ),
               ),
+              ListTile(
+                leading: const Icon(Icons.sync_alt_rounded),
+                title: const Text('VBA-M 联机方式'),
+                subtitle: Text(
+                  settings.vbamLinkMode == VbamLinkMode.broker
+                      ? '默认 0258 双线程 FIFO 锁步（已优化流畅度与结束握手）'
+                      : '备选 0304 上游原生 StartCableIPC/UpdateCableIPC 共享结构',
+                  style: const TextStyle(fontSize: 11),
+                ),
+                trailing: DropdownButton<VbamLinkMode>(
+                  value: settings.vbamLinkMode,
+                  underline: const SizedBox.shrink(),
+                  items: VbamLinkMode.values
+                      .map((m) => DropdownMenuItem(
+                            value: m,
+                            child: Text(
+                              m == VbamLinkMode.broker ? 'FIFO 桥接 (默认)' : '原生 CableIPC',
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                          ))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) {
+                      _updateAndSync(settings.copyWith(vbamLinkMode: v));
+                    }
+                  },
+                ),
+              ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                 child: Text(
