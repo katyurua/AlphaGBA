@@ -2446,10 +2446,10 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
     if (req == "vbam") {
         ok = tryLoadVbamIntoSlot(0, romPath, saveDir, false, outArr[1], outArr[2]);
         if (!ok) {
-            LOGW("Single mode VBA-M load failed; falling back to mGBA.");
+            LOGE("Single mode VBA-M load failed (auto-fallback DISABLED): %s",
+                 g_rt.slots[0].vbam.lastError().c_str());
         }
-    }
-    if (!ok) {
+    } else {
         ok = loadRomIntoSlot(0, romPath, saveDir, outArr[1], outArr[2]);
     }
     outArr[0] = ok ? 1 : 0;
@@ -2499,20 +2499,17 @@ Java_com_alphagba_emu_MainActivity_nativeLoadDualRoms(
             ok1 = tryLoadVbamIntoSlot(1, botRom, botSave, true, outArr[3], outArr[4]);
         }
         if (!(ok0 && ok1)) {
-            LOGW("Dual mode VBA-M load incomplete (slot0=%d slot1=%d). Note: Android linker may restrict isolated copy dlopen or libretro lacks SIO cable bridge. Falling back to mGBA.",
-                 ok0 ? 1 : 0, ok1 ? 1 : 0);
-            g_rt.slots[0].vbam.unloadGame();
-            g_rt.slots[1].vbam.unloadGame();
-            g_rt.slots[0].useVbam = false;
-            g_rt.slots[1].useVbam = false;
-            ok0 = false;
-            ok1 = false;
+            LOGE("Dual mode VBA-M load FAILED (slot0=%d slot1=%d, auto-fallback DISABLED). slot0Err=%s | slot1Err=%s",
+                 ok0 ? 1 : 0, ok1 ? 1 : 0,
+                 g_rt.slots[0].vbam.lastError().c_str(),
+                 g_rt.slots[1].vbam.lastError().c_str());
         } else {
-            LOGW("Dual mode is now running two isolated VBA-M libretro instances! Note: standard libretro does not expose VBA-M internal SIO link cable hooks between instances.");
+            LOGI("Dual mode is running TWO isolated VBA-M libretro instances (no mGBA fallback).");
         }
+    } else {
+        ok0 = loadRomIntoSlot(0, topRom, topSave, outArr[1], outArr[2]);
+        ok1 = loadRomIntoSlot(1, botRom, botSave, outArr[3], outArr[4]);
     }
-    if (!ok0) ok0 = loadRomIntoSlot(0, topRom, topSave, outArr[1], outArr[2]);
-    if (!ok1) ok1 = loadRomIntoSlot(1, botRom, botSave, outArr[3], outArr[4]);
     outArr[0] = (ok0 && ok1) ? 1 : 0;
     resolveCoreBackend(true);
     g_rt.activeAudioSlot.store(0, std::memory_order_relaxed);

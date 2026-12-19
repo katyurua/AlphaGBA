@@ -54,7 +54,8 @@ if [ -f "$LIBRETRO_DIR/jni/Android.mk" ] && [ -x "$NDK/ndk-build" ]; then
       exit 1
     fi
     cp -f "$BUILT_SO" "$OUT_BASE/$ABI/libvbam_libretro.so"
-    echo "Copied $BUILT_SO -> $OUT_BASE/$ABI/libvbam_libretro.so"
+    cp -f "$BUILT_SO" "$OUT_BASE/$ABI/libvbam_libretro_slot1.so"
+    echo "Copied $BUILT_SO -> $OUT_BASE/$ABI/libvbam_libretro.so (+ slot1 copy)"
   done
 else
   # Fallback: Makefile with NDK LLVM toolchain
@@ -84,12 +85,13 @@ else
       exit 1
     fi
     cp -f "$BUILT_SO" "$OUT_BASE/$ABI/libvbam_libretro.so"
-    echo "Copied $BUILT_SO -> $OUT_BASE/$ABI/libvbam_libretro.so"
+    cp -f "$BUILT_SO" "$OUT_BASE/$ABI/libvbam_libretro_slot1.so"
+    echo "Copied $BUILT_SO -> $OUT_BASE/$ABI/libvbam_libretro.so (+ slot1 copy)"
   }
 
   build_abi "arm64-v8a" "aarch64-linux-android" "android-arm64"
   build_abi "armeabi-v7a" "armv7a-linux-androideabi" "android-armv7"
 fi
 
-ls -lh "$OUT_BASE/arm64-v8a/libvbam_libretro.so" "$OUT_BASE/armeabi-v7a/libvbam_libretro.so"
+ls -lh "$OUT_BASE/arm64-v8a/"*.so "$OUT_BASE/armeabi-v7a/"*.so
 echo "VBA-M Android .so build complete."

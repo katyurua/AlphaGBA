@@ -196,41 +196,53 @@ public:
 
         std::string resolvedPath;
         if (isolateCopy) {
-            if (copyDir.empty()) {
-                lastError_ = "No writable dir provided for isolated VBA-M copy";
-                emitLog(VBAM_LOG_WARN, "[VBA-M slot=%d] %s", slotIndex_, lastError_.c_str());
-                return false;
-            }
-            const std::string srcPath = findLoadedSourcePath(primaryHandle);
-            if (srcPath.empty()) {
-                lastError_ = "Could not locate primary libvbam_libretro.so path via dladdr";
-                emitLog(VBAM_LOG_WARN, "[VBA-M slot=%d] %s", slotIndex_, lastError_.c_str());
-                return false;
-            }
-            const std::string dstPath = copyDir + "/libvbam_libretro_slot1.so";
-            if (!copyFileIfNeeded(srcPath, dstPath)) {
-                lastError_ = "Failed copying libvbam_libretro.so to " + dstPath;
-                emitLog(VBAM_LOG_WARN, "[VBA-M slot=%d] %s", slotIndex_, lastError_.c_str());
-                return false;
-            }
+            // Preferred: load pre-bundled libvbam_libretro_slot1.so directly from APK nativeLibraryDir
+            // (avoids APK virtual-path copy failures and Android W^X restrictions).
             ::dlerror();
-            void* h = ::dlopen(dstPath.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (!h) {
-                const char* err = ::dlerror();
-                lastError_ = std::string("dlopen isolated copy failed (") + dstPath + "): " +
-                             (err ? err : "unknown");
-                emitLog(VBAM_LOG_WARN, "[VBA-M slot=%d] %s", slotIndex_, lastError_.c_str());
-                return false;
+            void* h = ::dlopen("libvbam_libretro_slot1.so", RTLD_NOW | RTLD_LOCAL);
+            if (h && (!primaryHandle || h != primaryHandle)) {
+                handle_ = h;
+                isIsolatedCopy_ = true;
+                resolvedPath = "libvbam_libretro_slot1.so";
+            } else {
+                const char* preErr = ::dlerror();
+                const std::string preMsg = preErr ? std::string(preErr) : "not bundled";
+                if (copyDir.empty()) {
+                    lastError_ = "libvbam_libretro_slot1.so unavailable (" + preMsg + ") and no copyDir";
+                    emitLog(VBAM_LOG_ERROR, "[VBA-M slot=%d] %s", slotIndex_, lastError_.c_str());
+                    return false;
+                }
+                const std::string srcPath = findLoadedSourcePath(primaryHandle);
+                if (srcPath.empty()) {
+                    lastError_ = "libvbam_libretro_slot1.so unavailable (" + preMsg + ") and dladdr failed";
+                    emitLog(VBAM_LOG_ERROR, "[VBA-M slot=%d] %s", slotIndex_, lastError_.c_str());
+                    return false;
+                }
+                const std::string dstPath = copyDir + "/libvbam_libretro_slot1.so";
+                if (!copyFileIfNeeded(srcPath, dstPath)) {
+                    lastError_ = "libvbam_libretro_slot1.so not bundled (" + preMsg + "); copy from " + srcPath + " failed (rebuild APK with updated build_vbam_android.sh)";
+                    emitLog(VBAM_LOG_ERROR, "[VBA-M slot=%d] %s", slotIndex_, lastError_.c_str());
+                    return false;
+                }
+                ::dlerror();
+                h = ::dlopen(dstPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+                if (!h) {
+                    const char* err = ::dlerror();
+                    lastError_ = std::string("dlopen isolated copy failed (") + dstPath + "): " +
+                                 (err ? err : "unknown");
+                    emitLog(VBAM_LOG_ERROR, "[VBA-M slot=%d] %s", slotIndex_, lastError_.c_str());
+                    return false;
+                }
+                if (primaryHandle && h == primaryHandle) {
+                    lastError_ = "Android linker returned shared handle for isolated copy";
+                    emitLog(VBAM_LOG_ERROR, "[VBA-M slot=%d] %s", slotIndex_, lastError_.c_str());
+                    handle_ = nullptr;
+                    return false;
+                }
+                handle_ = h;
+                isIsolatedCopy_ = true;
+                resolvedPath = dstPath;
             }
-            if (primaryHandle && h == primaryHandle) {
-                lastError_ = "Android linker returned shared handle for isolated copy";
-                emitLog(VBAM_LOG_WARN, "[VBA-M slot=%d] %s", slotIndex_, lastError_.c_str());
-                handle_ = nullptr;
-                return false;
-            }
-            handle_ = h;
-            isIsolatedCopy_ = true;
-            resolvedPath = dstPath;
         } else {
             static constexpr const char* kCandidates[] = {
                 "libvbam_libretro.so",
