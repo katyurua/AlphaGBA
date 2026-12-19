@@ -88,7 +88,6 @@ class _DualEmulatorScreenState extends State<DualEmulatorScreen>
   int _bottomH = 160;
   int _activeSlot = 0;
   bool _paused = false;
-  double _speed = 1.0;
 
   @override
   void initState() {
