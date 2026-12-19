@@ -19,6 +19,8 @@ using VbamLinkUpdateFn = void (*)(int slotId, int ticks);
 
 // Symbols expected by gb.cpp when compiled without -DNO_LINK.
 // (gba_joybus_active is already defined in src/core/gba/gbaGlobals.cpp.)
+uint8_t gbSIO_SC = 0;
+bool LinkIsWaiting = false;
 bool LinkFirstTime = true;
 bool EmuReseted = true;
 
@@ -93,7 +95,7 @@ void LinkUpdate(int ticks) {
 }
 
 void gbInitLink() {}
-void gbLinkUpdate(int /*ticks*/) {}
+uint16_t gbLinkUpdate(uint8_t /*b*/, int /*gbSerialOn*/) { return 0xFFFF; }
 
 extern "C" {
 
