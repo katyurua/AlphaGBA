@@ -7,7 +7,6 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import '../../core/emulator/emulator_cheat_manager.dart';
-import '../../core/emulator/emulator_controller.dart';
 import '../../core/emulator/emulator_engine.dart';
 import '../../core/emulator/emulator_input.dart';
 import '../../core/models/emulator_settings.dart';

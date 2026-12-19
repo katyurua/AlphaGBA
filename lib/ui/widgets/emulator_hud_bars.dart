@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import '../../core/emulator/emulator_engine.dart';
+import '../../core/emulator/emulator_controller.dart';
 import '../../core/models/emulator_settings.dart';
 import '../../l10n/app_localizations.dart';
 
