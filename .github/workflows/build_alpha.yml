@@ -49,6 +49,10 @@ jobs:
         run: |
           bash scripts/fetch_mgba.sh
 
+      - name: Build VBA-M libretro core (.so) for Android
+        run: |
+          bash scripts/build_vbam_android.sh
+
       - name: Install Dart dependencies & generate l10n
         run: |
           flutter pub get
