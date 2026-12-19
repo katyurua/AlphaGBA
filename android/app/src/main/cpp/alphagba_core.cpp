@@ -425,7 +425,7 @@ void runSingleVbamStepWindowed(CoreSlot* slot, bool drawToWindow, uint64_t& post
 
 void logSlotHeartbeat(CoreSlot* slot, double fps, double spd, uint64_t totalFrames, uint64_t postedFrames, int& windowLockFailCount) {
     const uint16_t keys = slot->keyMask.load(std::memory_order_relaxed);
- else if (slot->useVbam) {
+    if (slot->useVbam) {
         const auto d = slot->vbam.getDebugInfo();
         LOGD("[Heartbeat VBA-M Slot %d] fps=%.1f (%.2fx) frames=%llu posted=%llu keys=0x%04X runs=%llu vFrames=%llu aFrames=%llu %ux%u pix=%s sr=%.1f env=%llu/%llu",
              slot->index,
