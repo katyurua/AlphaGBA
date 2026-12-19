@@ -494,6 +494,7 @@ struct VbamLinkBroker {
     std::atomic<uint64_t> postDelivTicksAtomic[2]{{0}, {0}};
     std::atomic<uint64_t> postDelivXferAtomic[2]{{0}, {0}};
     std::atomic<bool> postDelivWaiting[2]{{false}, {false}};
+    std::atomic<bool> masterWaiting{false};
     int updateTickAccum[2] = {0, 0};
     std::mutex frameBarrierMutex;
     std::condition_variable frameBarrierCv;
@@ -628,6 +629,8 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
             std::unique_lock<std::mutex> lock(g_vbamBroker.mutex);
             // Restore 0258 handshake: wait until Slave consumes packet AND runs 4096 ticks (~244us GBA time)
             // so its Serial IRQ handler loads the next SIOMLT_SEND word before Master starts the next transfer.
+            g_vbamBroker.masterWaiting.store(true, std::memory_order_release);
+            g_vbamBroker.frameBarrierCv.notify_all();
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
             waitedOk = g_vbamBroker.cv.wait_until(lock, deadline, [xferNo]() {
                 return !g_vbamBroker.active ||
@@ -635,6 +638,7 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
                         g_vbamBroker.postDelivXferAtomic[1].load(std::memory_order_acquire) >= xferNo &&
                         g_vbamBroker.postDelivTicksAtomic[1].load(std::memory_order_acquire) >= 4096);
             });
+            g_vbamBroker.masterWaiting.store(false, std::memory_order_release);
             if (!waitedOk && g_vbamBroker.active) {
                 timeoutDeliv1 = g_vbamBroker.deliveredCount[1];
                 timeoutPdXfer = g_vbamBroker.postDelivXferAtomic[1].load(std::memory_order_acquire);
@@ -805,6 +809,7 @@ static void attachVbamLinkBridge() {
     g_vbamBroker.postDelivXferAtomic[1].store(0, std::memory_order_relaxed);
     g_vbamBroker.postDelivWaiting[0].store(false, std::memory_order_relaxed);
     g_vbamBroker.postDelivWaiting[1].store(false, std::memory_order_relaxed);
+    g_vbamBroker.masterWaiting.store(false, std::memory_order_relaxed);
     g_vbamBroker.updateTickAccum[0] = g_vbamBroker.updateTickAccum[1] = 0;
     {
         std::lock_guard<std::mutex> flock(g_vbamBroker.frameBarrierMutex);
@@ -2535,14 +2540,22 @@ void emulationLoop(CoreSlot* slot) {
                     std::unique_lock<std::mutex> flock(g_vbamBroker.frameBarrierMutex);
                     const uint64_t myDone = g_vbamBroker.frameDone[myIdx];
                     if (myDone > g_vbamBroker.frameDone[otherIdx]) {
-                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
-                        g_vbamBroker.frameBarrierCv.wait_until(flock, deadline, [myDone, otherIdx, slot]() {
+                        // Allow up to 150ms so Slot 1 stays locked within <=1 frame even when link play
+                        // slows frames to 40-50ms (~20-27 FPS).  Release Slot 1 early if Slot 0 is actively
+                        // waiting for post-delivery ticks (prevents Master<->Slave deadlock while capping skew).
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+                        g_vbamBroker.frameBarrierCv.wait_until(flock, deadline, [myDone, myIdx, otherIdx, slot]() {
+                            const bool masterNeedsTicks =
+                                (myIdx == 1 &&
+                                 g_vbamBroker.masterWaiting.load(std::memory_order_acquire) &&
+                                 myDone <= g_vbamBroker.frameDone[0] + 1);
                             return !g_vbamBroker.active ||
                                    !slot->running.load(std::memory_order_acquire) ||
                                    slot->paused.load(std::memory_order_acquire) ||
                                    !g_rt.slots[otherIdx].running.load(std::memory_order_acquire) ||
                                    g_rt.slots[otherIdx].paused.load(std::memory_order_acquire) ||
-                                   g_vbamBroker.frameDone[otherIdx] >= myDone;
+                                   g_vbamBroker.frameDone[otherIdx] >= myDone ||
+                                   masterNeedsTicks;
                         });
                     }
                 }
