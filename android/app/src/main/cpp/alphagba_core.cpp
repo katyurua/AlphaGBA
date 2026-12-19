@@ -3484,6 +3484,7 @@ std::string buildFullDebugInfoJson() {
            "\"audioSlot\":%d,\"sr\":%d,\"muted\":%s,\"vol\":%.2f,\"spdSet\":%.2f,\"fsMode\":%d",
            mode, reqCoreSnap.c_str(), actCoreSnap.c_str(),
            g_rt.slots[0].vbam.isLoaded() ? "true" : "false",
+           g_vbamLinkMode.load(std::memory_order_relaxed) == 1 ? "cableIpc" : "broker",
            g_rt.activeAudioSlot.load(std::memory_order_relaxed),
            g_rt.activeSampleRate.load(std::memory_order_relaxed),
            g_rt.audioMuted.load(std::memory_order_relaxed) ? "true" : "false",
