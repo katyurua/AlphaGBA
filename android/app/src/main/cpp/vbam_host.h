@@ -788,6 +788,9 @@ public:
     void (*setControllerPortDevice_)(unsigned, unsigned) = nullptr;
     using LinkWriteFn = void (*)(int slotId, uint16_t value);
     using LinkUpdateFn = void (*)(int slotId, int ticks);
+    using IpcLogFn = void (*)(int slotId, uint32_t numXfer, uint16_t p1, uint16_t p2, uint16_t siocnt, uint16_t rcnt, int irq);
+    void (*linkAttachIpc_)(int slotId, void* sharedPtr, IpcLogFn logFn) = nullptr;
+    void (*linkDetachIpc_)(void) = nullptr;
     void (*linkSetCallbacks_)(int, LinkWriteFn, LinkWriteFn, LinkUpdateFn) = nullptr;
     void (*linkSetConnected_)(int) = nullptr;
     void (*linkGetRegs_)(uint16_t*) = nullptr;
@@ -796,8 +799,12 @@ public:
     uint16_t (*linkReadIo_)(uint16_t) = nullptr;
     void (*linkWriteIo_)(uint16_t, uint16_t) = nullptr;
 
+    bool hasIpcBridge() const {
+        return linkAttachIpc_ && linkDetachIpc_ && linkGetRegs_;
+    }
+
     bool hasLinkBridge() const {
-        return linkSetCallbacks_ && linkSetConnected_ && linkGetRegs_ && linkSetMulti_ && linkSetSiocnt_;
+        return hasIpcBridge() || (linkSetCallbacks_ && linkSetConnected_ && linkGetRegs_ && linkSetMulti_ && linkSetSiocnt_);
     }
 
 private:
@@ -909,6 +916,8 @@ private:
         loadOptSym("retro_get_memory_data", getMemoryData_);
         loadOptSym("retro_get_memory_size", getMemorySize_);
         loadOptSym("retro_set_controller_port_device", setControllerPortDevice_);
+        loadOptSym("vbam_link_attach_ipc", linkAttachIpc_);
+        loadOptSym("vbam_link_detach_ipc", linkDetachIpc_);
         loadOptSym("vbam_link_set_callbacks", linkSetCallbacks_);
         loadOptSym("vbam_link_set_connected", linkSetConnected_);
         loadOptSym("vbam_link_get_regs", linkGetRegs_);
@@ -940,6 +949,8 @@ private:
         getMemoryData_ = nullptr;
         getMemorySize_ = nullptr;
         setControllerPortDevice_ = nullptr;
+        linkAttachIpc_ = nullptr;
+        linkDetachIpc_ = nullptr;
         linkSetCallbacks_ = nullptr;
         linkSetConnected_ = nullptr;
         linkGetRegs_ = nullptr;

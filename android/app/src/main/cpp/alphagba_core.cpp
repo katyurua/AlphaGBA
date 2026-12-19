@@ -412,6 +412,52 @@ void resolveCoreBackend(bool isDual) {
 }
 
 
+// In-process replacement for upstream VBA-M's LINKDATA shared memory (gbaLink.cpp).
+// ABI MUST match VbamIpcShared in scripts/vbam_patches/vbam_link_bridge.cpp.
+using VbamIpcLogFn = void (*)(int slotId,
+                              uint32_t numXfer,
+                              uint16_t p1,
+                              uint16_t p2,
+                              uint16_t siocnt,
+                              uint16_t rcnt,
+                              int irq);
+
+struct VbamIpcShared {
+    std::mutex mutex;
+    std::condition_variable cv;
+
+    bool active = false;
+    uint8_t numgbas = 2;
+    uint8_t trgbas = 2;
+    uint8_t linkflags = 0x03;
+
+    uint16_t linkdata[4] = {0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF};
+    uint16_t linkcmd[4] = {0, 0, 0, 0};
+    uint32_t numtransfers = 0;
+    int32_t lastlinktime = 0;
+
+    uint32_t slotDataSeq[2] = {0, 0};
+    uint32_t slotDoneSeq[2] = {0, 0};
+
+    uint16_t lastLoggedM0 = 0xFFFF;
+    uint16_t lastLoggedM1 = 0xFFFF;
+    VbamIpcLogFn logFn = nullptr;
+};
+VbamIpcShared g_vbamIpc;
+
+static void vbamIpcLogCallback(int slotId,
+                               uint32_t numXfer,
+                               uint16_t p1,
+                               uint16_t p2,
+                               uint16_t siocnt,
+                               uint16_t rcnt,
+                               int irq) {
+    LOGI("[VBA-M IPC] slot=%d xfer#%u P1=0x%04X P2=0x%04X SC=0x%04X RCNT=0x%04X irq=%d f=[%llu,%llu]",
+         slotId, numXfer, p1, p2, siocnt, rcnt, irq,
+         static_cast<unsigned long long>(g_rt.slots[0].frameCounter.load(std::memory_order_relaxed)),
+         static_cast<unsigned long long>(g_rt.slots[1].frameCounter.load(std::memory_order_relaxed)));
+}
+
 struct VbamPendingXfer {
     bool active = false;
     int ticksLeft = 0;
@@ -643,12 +689,38 @@ static void attachVbamLinkBridge() {
         LOGW("[VBA-M Broker] vbam_link_* symbols missing in loaded .so (rebuild with scripts/vbam_patches).");
         return;
     }
+    if (g_rt.slots[0].vbam.hasIpcBridge() && g_rt.slots[1].vbam.hasIpcBridge()) {
+        {
+            std::lock_guard<std::mutex> ipcLock(g_vbamIpc.mutex);
+            g_vbamIpc.active = true;
+            g_vbamIpc.numgbas = 2;
+            g_vbamIpc.trgbas = 2;
+            g_vbamIpc.linkflags = 0x03;
+            for (int i = 0; i < 4; ++i) {
+                g_vbamIpc.linkdata[i] = 0xFFFF;
+                g_vbamIpc.linkcmd[i] = 0;
+            }
+            g_vbamIpc.numtransfers = 0;
+            g_vbamIpc.lastlinktime = 0;
+            g_vbamIpc.slotDataSeq[0] = g_vbamIpc.slotDataSeq[1] = 0;
+            g_vbamIpc.slotDoneSeq[0] = g_vbamIpc.slotDoneSeq[1] = 0;
+            g_vbamIpc.lastLoggedM0 = 0xFFFF;
+            g_vbamIpc.lastLoggedM1 = 0xFFFF;
+            g_vbamIpc.logFn = vbamIpcLogCallback;
+        }
+        g_rt.slots[0].vbam.linkAttachIpc_(0, &g_vbamIpc, vbamIpcLogCallback);
+        g_rt.slots[1].vbam.linkAttachIpc_(1, &g_vbamIpc, vbamIpcLogCallback);
+        g_vbamBroker.active = true;
+        LOGI("[VBA-M IPC] ATTACHED native StartCableIPC/UpdateCableIPC in-process LINKDATA bridge to Slot 0 & Slot 1!");
+        return;
+    }
+
     g_rt.slots[0].vbam.linkSetCallbacks_(0, vbamLinkOnSiocntWrite, vbamLinkOnRcntWrite, vbamLinkOnUpdate);
     g_rt.slots[1].vbam.linkSetCallbacks_(1, vbamLinkOnSiocntWrite, vbamLinkOnRcntWrite, vbamLinkOnUpdate);
     g_rt.slots[0].vbam.linkSetConnected_(1);
     g_rt.slots[1].vbam.linkSetConnected_(1);
     g_vbamBroker.active = true;
-    LOGI("[VBA-M Broker] ATTACHED native vbam_link_* bridge (2-thread FIFO lockstep) to Slot 0 & Slot 1!");
+    LOGI("[VBA-M Broker] ATTACHED legacy vbam_link_* bridge (2-thread FIFO lockstep) to Slot 0 & Slot 1!");
 }
 
 static void detachVbamLinkBridge() {
@@ -656,11 +728,21 @@ static void detachVbamLinkBridge() {
     if (!g_vbamBroker.active) return;
     g_vbamBroker.active = false;
     g_vbamBroker.cv.notify_all();
-    if (g_rt.slots[0].vbam.hasLinkBridge()) {
+    {
+        std::lock_guard<std::mutex> ipcLock(g_vbamIpc.mutex);
+        g_vbamIpc.active = false;
+        g_vbamIpc.logFn = nullptr;
+        g_vbamIpc.cv.notify_all();
+    }
+    if (g_rt.slots[0].vbam.hasIpcBridge()) {
+        g_rt.slots[0].vbam.linkDetachIpc_();
+    } else if (g_rt.slots[0].vbam.hasLinkBridge()) {
         g_rt.slots[0].vbam.linkSetConnected_(0);
         g_rt.slots[0].vbam.linkSetCallbacks_(0, nullptr, nullptr, nullptr);
     }
-    if (g_rt.slots[1].vbam.hasLinkBridge()) {
+    if (g_rt.slots[1].vbam.hasIpcBridge()) {
+        g_rt.slots[1].vbam.linkDetachIpc_();
+    } else if (g_rt.slots[1].vbam.hasLinkBridge()) {
         g_rt.slots[1].vbam.linkSetConnected_(0);
         g_rt.slots[1].vbam.linkSetCallbacks_(1, nullptr, nullptr, nullptr);
     }
