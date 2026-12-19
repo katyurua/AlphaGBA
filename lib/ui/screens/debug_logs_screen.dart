@@ -68,8 +68,7 @@ class _DebugLogsScreenState extends State<DebugLogsScreen> {
 
       // Collect latest full logs before saving.
       final entries = await _service.collectEntries();
-      final text = entries.map((e) => e.format()).join('
-');
+      final text = entries.map((e) => e.format()).join('\n');
       final saved = await NativeBridge().saveLogToDirectory(text);
       if (!mounted) return;
       final fileName = saved['fileName'] ?? 'alphagba_log.txt';
