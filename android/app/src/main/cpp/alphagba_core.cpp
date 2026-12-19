@@ -631,9 +631,13 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
             // so its Serial IRQ handler loads the next SIOMLT_SEND word before Master starts the next transfer.
             g_vbamBroker.masterWaiting.store(true, std::memory_order_release);
             g_vbamBroker.frameBarrierCv.notify_all();
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
             waitedOk = g_vbamBroker.cv.wait_until(lock, deadline, [xferNo]() {
                 return !g_vbamBroker.active ||
+                       !g_rt.slots[1].running.load(std::memory_order_acquire) ||
+                       g_rt.slots[1].paused.load(std::memory_order_acquire) ||
+                       !g_vbamBroker.inMulti[0] ||
+                       !g_vbamBroker.inMulti[1] ||
                        (g_vbamBroker.deliveredCount[1] >= xferNo &&
                         g_vbamBroker.postDelivXferAtomic[1].load(std::memory_order_acquire) >= xferNo &&
                         g_vbamBroker.postDelivTicksAtomic[1].load(std::memory_order_acquire) >= 4096);
@@ -2535,19 +2539,26 @@ void emulationLoop(CoreSlot* slot) {
             if (g_vbamBroker.active && g_rt.slots[0].useVbam && g_rt.slots[1].useVbam) {
                 const int myIdx = (slot->index == 1) ? 1 : 0;
                 const int otherIdx = 1 - myIdx;
-                if (g_rt.slots[otherIdx].running.load(std::memory_order_acquire) &&
+                const uint16_t sc0 = g_vbamBroker.cachedSiocntAtomic[0].load(std::memory_order_acquire);
+                const uint16_t sc1 = g_vbamBroker.cachedSiocntAtomic[1].load(std::memory_order_acquire);
+                const bool linkIrqActive = ((sc0 | sc1) & 0x4000u) != 0;
+                const bool transferActive =
+                    linkIrqActive ||
+                    g_vbamBroker.masterWaiting.load(std::memory_order_acquire) ||
+                    g_vbamBroker.queueSizeAtomic[0].load(std::memory_order_acquire) > 0 ||
+                    g_vbamBroker.queueSizeAtomic[1].load(std::memory_order_acquire) > 0 ||
+                    g_vbamBroker.postDelivWaiting[1].load(std::memory_order_acquire);
+                if (transferActive &&
+                    g_rt.slots[otherIdx].running.load(std::memory_order_acquire) &&
                     !g_rt.slots[otherIdx].paused.load(std::memory_order_acquire)) {
                     std::unique_lock<std::mutex> flock(g_vbamBroker.frameBarrierMutex);
                     const uint64_t myDone = g_vbamBroker.frameDone[myIdx];
-                    if (myDone > g_vbamBroker.frameDone[otherIdx]) {
-                        // Allow up to 150ms so Slot 1 stays locked within <=1 frame even when link play
-                        // slows frames to 40-50ms (~20-27 FPS).  Release Slot 1 early if Slot 0 is actively
-                        // waiting for post-delivery ticks (prevents Master<->Slave deadlock while capping skew).
-                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+                    const uint64_t otherDone = g_vbamBroker.frameDone[otherIdx];
+                    if (myDone > otherDone && (myDone - otherDone) <= 4) {
+                        // Keep both instances locked within <=1 frame during active link play.
+                        // Release Slot 1 early if Slot 0 is actively waiting for delivery / post-delivery ticks.
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
                         g_vbamBroker.frameBarrierCv.wait_until(flock, deadline, [myDone, myIdx, otherIdx, slot]() {
-                            // Never freeze Slot 1 at the frame barrier when Slot 0 is actively waiting for
-                            // Slave delivery / 4096 post-delivery ticks (even if Slot 1 is >1 frame ahead),
-                            // otherwise Master hits WAIT_TIMEOUT and corrupts the handshake queue.
                             const bool slaveMustPump =
                                 (myIdx == 1 &&
                                  (g_vbamBroker.masterWaiting.load(std::memory_order_acquire) ||
@@ -2562,6 +2573,13 @@ void emulationLoop(CoreSlot* slot) {
                                    slaveMustPump;
                         });
                     }
+                } else if (!transferActive) {
+                    // No active link transfer/IRQ: resync frameDone counters so a previously ahead
+                    // Slave never stalls at the barrier once link play ends.
+                    std::lock_guard<std::mutex> flock(g_vbamBroker.frameBarrierMutex);
+                    const uint64_t syncBase = std::min(g_vbamBroker.frameDone[0], g_vbamBroker.frameDone[1]);
+                    g_vbamBroker.frameDone[0] = syncBase;
+                    g_vbamBroker.frameDone[1] = syncBase;
                 }
             }
             std::lock_guard<std::mutex> lock(slot->coreMutex);
