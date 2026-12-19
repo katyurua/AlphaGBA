@@ -117,7 +117,6 @@ class _DualEmulatorScreenState extends State<DualEmulatorScreen>
       dualOptions['frameskip'] = 0; // Dual link mode forces exact native frames (no frameskip).
       await NativeBridge.methodChannel.invokeMethod<void>(
           'applyCoreOptions', dualOptions);
-      _speed = 1.0;
       await NativeBridge.methodChannel
           .invokeMethod<void>('setSpeedMultiplier', {'speed': 1.0});
 
