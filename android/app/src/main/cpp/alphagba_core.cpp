@@ -54,8 +54,8 @@ extern "C" {
 
 namespace {
 
-constexpr size_t kMaxLogLines = 3000;
-constexpr size_t kMaxLogFileBytes = 2 * 1024 * 1024;
+constexpr size_t kMaxLogLines = 10000;
+constexpr size_t kMaxLogFileBytes = 10 * 1024 * 1024;
 std::mutex g_logMutex;
 std::deque<std::string> g_logLines;
 std::string g_logFilePath;
@@ -179,7 +179,7 @@ void initLogFileLocked(const std::string& path) {
 void logMessage(int priority, const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    char body[1024];
+    char body[4096];
     vsnprintf(body, sizeof(body), fmt, args);
     va_end(args);
 
@@ -210,7 +210,7 @@ void logMessage(int priority, const char* fmt, ...) {
     char stamp[16];
     std::strftime(stamp, sizeof(stamp), "%H:%M:%S", &local);
 
-    char line[1100];
+    char line[4200];
     std::snprintf(
         line,
         sizeof(line),
@@ -264,6 +264,9 @@ struct CoreSlot {
     std::mutex windowMutex;
 
     struct mCore* core = nullptr;
+    bool useVbam = false;
+    alphagba::VbamHost vbam;
+    std::vector<int16_t> vbamResampleBuf;
     ANativeWindow* window = nullptr;
     unsigned videoWidth = 240;
     unsigned videoHeight = 160;
@@ -319,7 +322,74 @@ std::mutex g_corePrefMutex;
 std::string g_singleCorePref = "mgba";
 std::string g_dualCorePref = "vbam";
 std::string g_activeCoreName = "mgba";
-alphagba::VbamHost g_vbamHost;
+std::atomic<bool> g_lastLoadWasDual{false};
+
+void vbamHostLogSink(int level, const char* msg) {
+    int prio = ANDROID_LOG_INFO;
+    if (level == alphagba::VBAM_LOG_DEBUG) prio = ANDROID_LOG_DEBUG;
+    else if (level == alphagba::VBAM_LOG_WARN) prio = ANDROID_LOG_WARN;
+    else if (level == alphagba::VBAM_LOG_ERROR) prio = ANDROID_LOG_ERROR;
+    logMessage(prio, "%s", msg ? msg : "");
+}
+
+template <int SlotIdx>
+void vbamLogPrintfCb(int level, const char* fmt, ...) {
+    char buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", args);
+    va_end(args);
+    // Trim trailing newlines
+    size_t len = std::strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
+    int prio = ANDROID_LOG_INFO;
+    if (level == alphagba::VBAM_LOG_DEBUG) prio = ANDROID_LOG_DEBUG;
+    else if (level == alphagba::VBAM_LOG_WARN) prio = ANDROID_LOG_WARN;
+    else if (level == alphagba::VBAM_LOG_ERROR) prio = ANDROID_LOG_ERROR;
+    logMessage(prio, "[VBA-M Core slot=%d] %s", SlotIdx, buf);
+}
+
+template <int SlotIdx>
+bool vbamEnvCb(unsigned cmd, void* data) {
+    return g_rt.slots[SlotIdx].vbam.handleEnvironment(cmd, data);
+}
+
+template <int SlotIdx>
+void vbamVideoCb(const void* data, unsigned width, unsigned height, size_t pitch) {
+    g_rt.slots[SlotIdx].vbam.onVideoRefresh(data, width, height, pitch);
+}
+
+template <int SlotIdx>
+void vbamAudioCb(int16_t left, int16_t right) {
+    g_rt.slots[SlotIdx].vbam.onAudioSample(left, right);
+}
+
+template <int SlotIdx>
+size_t vbamAudioBatchCb(const int16_t* data, size_t frames) {
+    return g_rt.slots[SlotIdx].vbam.onAudioBatch(data, frames);
+}
+
+template <int SlotIdx>
+void vbamInputPollCb(void) {}
+
+template <int SlotIdx>
+int16_t vbamInputStateCb(unsigned port, unsigned device, unsigned index, unsigned id) {
+    return g_rt.slots[SlotIdx].vbam.queryInputState(port, device, index, id);
+}
+
+void attachVbamCallbacksForSlot(int idx) {
+    auto& host = g_rt.slots[idx].vbam;
+    host.setLogger(vbamHostLogSink);
+    if (idx == 0) {
+        host.setLogPrintfHook(vbamLogPrintfCb<0>);
+        host.attachCallbacks(vbamEnvCb<0>, vbamVideoCb<0>, vbamAudioCb<0>,
+                             vbamAudioBatchCb<0>, vbamInputPollCb<0>, vbamInputStateCb<0>);
+    } else {
+        host.setLogPrintfHook(vbamLogPrintfCb<1>);
+        host.attachCallbacks(vbamEnvCb<1>, vbamVideoCb<1>, vbamAudioCb<1>,
+                             vbamAudioBatchCb<1>, vbamInputPollCb<1>, vbamInputStateCb<1>);
+    }
+}
 
 void resolveCoreBackend(bool isDual) {
     std::string req;
@@ -327,20 +397,22 @@ void resolveCoreBackend(bool isDual) {
         std::lock_guard<std::mutex> lock(g_corePrefMutex);
         req = isDual ? g_dualCorePref : g_singleCorePref;
     }
-    if (req == "vbam") {
-        if (g_vbamHost.ensureLoaded()) {
-            std::lock_guard<std::mutex> lock(g_corePrefMutex);
-            g_activeCoreName = "vbam";
-            LOGI("Core backend ready: VBA-M (libvbam_libretro.so loaded)");
-            return;
+    const bool s0Vbam = g_rt.slots[0].useVbam && g_rt.slots[0].vbam.isGameLoaded();
+    const bool s1Vbam = g_rt.slots[1].useVbam && g_rt.slots[1].vbam.isGameLoaded();
+    {
+        std::lock_guard<std::mutex> lock(g_corePrefMutex);
+        if (isDual) {
+            g_activeCoreName = (s0Vbam && s1Vbam) ? "vbam" : "mgba";
         } else {
-            LOGW("VBA-M requested (%s mode) but libvbam_libretro.so is not bundled: %s. Falling back to mGBA.",
-                 isDual ? "dual" : "single", g_vbamHost.lastError().c_str());
+            g_activeCoreName = s0Vbam ? "vbam" : "mgba";
         }
     }
-    std::lock_guard<std::mutex> lock(g_corePrefMutex);
-    g_activeCoreName = "mgba";
+    LOGI("resolveCoreBackend(isDual=%d): req=%s active=%s slot0Vbam=%d slot1Vbam=%d",
+         isDual ? 1 : 0, req.c_str(), g_activeCoreName.c_str(), s0Vbam ? 1 : 0, s1Vbam ? 1 : 0);
 }
+
+std::string buildFullDebugInfoJson();
+void dumpFullStateToLog(const char* reason);
 
 
 // 自适应虚拟联机中间人（LinkBroker）：
@@ -1604,6 +1676,79 @@ void runSingleStepWindowed(CoreSlot* slot, bool drawToWindow, uint64_t& postedFr
     pumpAudioSamples(*slot, slot->core, steps);
 }
 
+void pumpVbamAudio(CoreSlot& slot, int speedStepCount) {
+    const auto& pcm = slot.vbam.pendingAudio();
+    const size_t inFrames = pcm.size() / 2;
+    if (inFrames == 0) return;
+    if (!slot.loggedFirstAudio.exchange(true, std::memory_order_relaxed)) {
+        LOGI("[VBA-M Slot %d] first audio batch: %zu frames (sr=%.1f activeAudioSlot=%d)",
+             slot.index, inFrames, slot.vbam.sampleRate(),
+             g_rt.activeAudioSlot.load(std::memory_order_relaxed));
+    }
+    if (slot.index != g_rt.activeAudioSlot.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const double inSr = slot.vbam.sampleRate();
+    const double outSr = static_cast<double>(g_rt.activeSampleRate.load(std::memory_order_relaxed));
+    const double ratio = (inSr > 1000.0 && outSr > 1000.0) ? (inSr / outSr) : 1.0;
+    const double step = ratio * (speedStepCount > 1 ? static_cast<double>(speedStepCount) : 1.0);
+    if (std::fabs(step - 1.0) < 0.01) {
+        g_rt.audioRing.write(pcm.data(), inFrames);
+        return;
+    }
+    const size_t outFrames = static_cast<size_t>(std::max(1.0, inFrames / step));
+    slot.vbamResampleBuf.resize(outFrames * 2);
+    for (size_t i = 0; i < outFrames; ++i) {
+        const size_t srcIdx = std::min(inFrames - 1, static_cast<size_t>(i * step));
+        slot.vbamResampleBuf[i * 2] = pcm[srcIdx * 2];
+        slot.vbamResampleBuf[i * 2 + 1] = pcm[srcIdx * 2 + 1];
+    }
+    g_rt.audioRing.write(slot.vbamResampleBuf.data(), outFrames);
+}
+
+void runSingleVbamStepWindowed(CoreSlot* slot, bool drawToWindow, uint64_t& postedFrames, int& windowLockFailCount, int steps) {
+    const uint16_t keys = slot->keyMask.load(std::memory_order_relaxed);
+    slot->vbam.runOneFrame(keys);
+    slot->videoWidth = slot->vbam.width();
+    slot->videoHeight = slot->vbam.height();
+
+    if (drawToWindow) {
+        const auto& rgba = slot->vbam.frameRgba();
+        if (!rgba.empty()) {
+            std::lock_guard<std::mutex> wlock(slot->windowMutex);
+            if (slot->window) {
+                ANativeWindow_Buffer buf{};
+                if (ANativeWindow_lock(slot->window, &buf, nullptr) == 0) {
+                    const int32_t maxH = std::min(buf.height, static_cast<int32_t>(slot->videoHeight));
+                    const int32_t maxW = std::min(buf.width, static_cast<int32_t>(slot->videoWidth));
+                    auto* dst = static_cast<uint32_t*>(buf.bits);
+                    for (int32_t y = 0; y < maxH; ++y) {
+                        std::memcpy(dst + y * buf.stride,
+                                    rgba.data() + static_cast<size_t>(y) * slot->videoWidth,
+                                    static_cast<size_t>(maxW) * 4);
+                    }
+                    const int thumbSlot = slot->pendingThumbSlot.exchange(0, std::memory_order_relaxed);
+                    if (thumbSlot > 0 && !slot->saveDir.empty() && !slot->romBase.empty()) {
+                        const std::string thumbPath = slot->saveDir + "/" + slot->romBase + ".ss" + std::to_string(thumbSlot) + ".bmp";
+                        writeBmpThumbnail(thumbPath, dst, maxW, maxH, buf.stride);
+                    }
+                    if (slot->paused.load(std::memory_order_relaxed)) {
+                        slot->lastFrame.resize(static_cast<size_t>(maxW) * maxH);
+                        for (int32_t y = 0; y < maxH; ++y) {
+                            std::memcpy(slot->lastFrame.data() + y * maxW, dst + y * buf.stride, static_cast<size_t>(maxW) * 4);
+                        }
+                    }
+                    ANativeWindow_unlockAndPost(slot->window);
+                    ++postedFrames;
+                } else {
+                    ++windowLockFailCount;
+                }
+            }
+        }
+    }
+    pumpVbamAudio(*slot, steps);
+}
+
 void logSioModeIfChanged(CoreSlot* slot) {
     if (!slot->core || slot->core->platform(slot->core) != mPLATFORM_GBA) return;
     auto* gba = static_cast<struct GBA*>(slot->core->board);
@@ -1660,6 +1805,23 @@ void logSlotHeartbeat(CoreSlot* slot, double fps, double spd, uint64_t totalFram
                  g_lockstep.broker.lastPacket[0],
                  g_lockstep.broker.lastPacket[1]);
         }
+    } else if (slot->useVbam) {
+        const auto d = slot->vbam.getDebugInfo();
+        LOGD("[Heartbeat VBA-M Slot %d] fps=%.1f (%.2fx) frames=%llu posted=%llu keys=0x%04X runs=%llu vFrames=%llu aFrames=%llu %ux%u pix=%s sr=%.1f env=%llu/%llu",
+             slot->index,
+             fps,
+             spd,
+             static_cast<unsigned long long>(totalFrames),
+             static_cast<unsigned long long>(postedFrames),
+             keys,
+             static_cast<unsigned long long>(d.runCalls),
+             static_cast<unsigned long long>(d.videoFrames),
+             static_cast<unsigned long long>(d.audioFrames),
+             d.width, d.height,
+             alphagba::VbamHost::pixelFormatName(d.pixelFormat),
+             d.sampleRate,
+             static_cast<unsigned long long>(d.envCalls),
+             static_cast<unsigned long long>(d.unhandledEnvCalls));
     } else {
         LOGD("[Heartbeat Slot %d] fps=%.1f (%.2fx) frames=%llu posted=%llu keys=0x%04X",
              slot->index,
@@ -1668,6 +1830,9 @@ void logSlotHeartbeat(CoreSlot* slot, double fps, double spd, uint64_t totalFram
              static_cast<unsigned long long>(totalFrames),
              static_cast<unsigned long long>(postedFrames),
              keys);
+    }
+    if (slot->index == 0) {
+        dumpFullStateToLog("heartbeat");
     }
     if (windowLockFailCount > 0) {
         LOGW("Slot %d ANativeWindow_lock failed %d times in window", slot->index, windowLockFailCount);
@@ -1829,8 +1994,9 @@ void emulationLoop(CoreSlot* slot) {
     int windowLockFailCount1 = 0;
     auto nextFrameTime = clock::now();
 
-    LOGI("Emulation thread started for slot %d (speed=%.2fx fsMode=%d lockstep=%d)",
+    LOGI("Emulation thread started for slot %d (backend=%s speed=%.2fx fsMode=%d lockstep=%d)",
          slot->index,
+         slot->useVbam ? "VBA-M" : "mGBA",
          g_rt.speedMultiplier.load(std::memory_order_relaxed),
          g_rt.frameskipMode.load(std::memory_order_relaxed),
          g_lockstep.active ? 1 : 0);
@@ -1857,6 +2023,8 @@ void emulationLoop(CoreSlot* slot) {
         }
 
         const bool interleavedDual =
+            !slot->useVbam &&
+            !g_rt.slots[1].useVbam &&
             (slot->index == 0) &&
             g_lockstep.active &&
             g_lockstep.isGba &&
@@ -1884,6 +2052,22 @@ void emulationLoop(CoreSlot* slot) {
                 ++totalFrames;
                 slot->frameCounter.fetch_add(1, std::memory_order_relaxed);
                 s1->frameCounter.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else if (slot->useVbam) {
+            std::lock_guard<std::mutex> lock(slot->coreMutex);
+            if (!slot->vbam.isGameLoaded()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                continue;
+            }
+            for (int s = 0; s < steps; ++s) {
+                if (!slot->running.load(std::memory_order_acquire) ||
+                    slot->paused.load(std::memory_order_acquire)) {
+                    break;
+                }
+                runSingleVbamStepWindowed(slot, s == steps - 1, postedFrames, windowLockFailCount, steps);
+                ++emulatedFramesInWindow;
+                ++totalFrames;
+                slot->frameCounter.fetch_add(1, std::memory_order_relaxed);
             }
         } else {
             std::lock_guard<std::mutex> lock(slot->coreMutex);
@@ -1952,6 +2136,14 @@ void emulationLoop(CoreSlot* slot) {
                    !slot->paused.load(std::memory_order_acquire)) {
                 {
                     std::lock_guard<std::mutex> lock(slot->coreMutex);
+                    if (slot->useVbam) {
+                        if (!slot->vbam.isGameLoaded()) break;
+                        slot->vbam.runOneFrame(slot->keyMask.load(std::memory_order_relaxed));
+                        pumpVbamAudio(*slot, 1);
+                        ++emulatedFramesInWindow;
+                        ++totalFrames;
+                        break;
+                    }
                     if (!slot->core) break;
                     if (slot->scratchBuffer.size() < static_cast<size_t>(slot->videoWidth) * slot->videoHeight) {
                         slot->scratchBuffer.resize(static_cast<size_t>(slot->videoWidth) * slot->videoHeight);
@@ -2061,6 +2253,53 @@ void setSurfaceForSlot(JNIEnv* env, int idx, jobject surface, jint width, jint h
             }
         }
     }
+}
+
+bool tryLoadVbamIntoSlot(int idx, const std::string& romPath, const std::string& saveDir, bool isolateCopy, int& outW, int& outH) {
+    CoreSlot& s = g_rt.slots[idx];
+    s.index = idx;
+    std::lock_guard<std::mutex> lock(s.coreMutex);
+    s.saveDir = saveDir;
+    const size_t slash = romPath.find_last_of('/');
+    const std::string fname = (slash == std::string::npos) ? romPath : romPath.substr(slash + 1);
+    const size_t dot = fname.find_last_of('.');
+    s.romBase = (dot == std::string::npos) ? fname : fname.substr(0, dot);
+    s.loggedFirstAudio.store(false, std::memory_order_relaxed);
+    s.loggedAudioDiag.store(false, std::memory_order_relaxed);
+    s.lastSioMode = -1;
+    s.frameCounter.store(0, std::memory_order_relaxed);
+
+    if (s.useVbam || s.vbam.isGameLoaded()) {
+        s.vbam.unloadGame();
+        s.useVbam = false;
+    }
+    if (s.core) {
+        s.core->deinit(s.core);
+        s.core = nullptr;
+    }
+
+    s.vbam.setLogger(vbamHostLogSink);
+    void* primaryHandle = (idx == 1) ? g_rt.slots[0].vbam.rawHandle() : nullptr;
+    if (!s.vbam.ensureLoaded(idx, isolateCopy, saveDir, primaryHandle)) {
+        LOGW("[VBA-M slot=%d] ensureLoaded failed: %s", idx, s.vbam.lastError().c_str());
+        s.useVbam = false;
+        return false;
+    }
+    attachVbamCallbacksForSlot(idx);
+    unsigned w = 240, h = 160;
+    if (!s.vbam.loadGame(romPath, saveDir, s.romBase, w, h)) {
+        LOGW("[VBA-M slot=%d] loadGame failed: %s", idx, s.vbam.lastError().c_str());
+        s.useVbam = false;
+        return false;
+    }
+    s.videoWidth = w;
+    s.videoHeight = h;
+    s.useVbam = true;
+    outW = static_cast<int>(w);
+    outH = static_cast<int>(h);
+    LOGI("Slot %d ROM ready on VBA-M: %s (%dx%d isolated=%d saveDir=%s romBase=%s)",
+         idx, romPath.c_str(), outW, outH, s.vbam.isIsolatedCopy() ? 1 : 0, saveDir.c_str(), s.romBase.c_str());
+    return true;
 }
 
 bool loadRomIntoSlot(int idx, const std::string& romPath, const std::string& saveDir, int& outW, int& outH) {
@@ -2196,11 +2435,27 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
     env->ReleaseStringUTFChars(romPathJ, romPathC);
     env->ReleaseStringUTFChars(saveDirJ, saveDirC);
 
-    int outArr[3] = {0, 240, 160};
-    if (loadRomIntoSlot(0, romPath, saveDir, outArr[1], outArr[2])) {
-        outArr[0] = 1;
+    g_lastLoadWasDual.store(false, std::memory_order_relaxed);
+    std::string req;
+    {
+        std::lock_guard<std::mutex> lock(g_corePrefMutex);
+        req = g_singleCorePref;
     }
+    int outArr[3] = {0, 240, 160};
+    bool ok = false;
+    if (req == "vbam") {
+        ok = tryLoadVbamIntoSlot(0, romPath, saveDir, false, outArr[1], outArr[2]);
+        if (!ok) {
+            LOGW("Single mode VBA-M load failed; falling back to mGBA.");
+        }
+    }
+    if (!ok) {
+        ok = loadRomIntoSlot(0, romPath, saveDir, outArr[1], outArr[2]);
+    }
+    outArr[0] = ok ? 1 : 0;
+    resolveCoreBackend(false);
     g_rt.activeAudioSlot.store(0, std::memory_order_relaxed);
+    dumpFullStateToLog("nativeLoadRom");
 
     jintArray result = env->NewIntArray(3);
     env->SetIntArrayRegion(result, 0, 3, outArr);
@@ -2230,13 +2485,40 @@ Java_com_alphagba_emu_MainActivity_nativeLoadDualRoms(
     const std::string botRom = toStr(bottomRomJ);
     const std::string botSave = toStr(bottomSaveJ);
 
+    g_lastLoadWasDual.store(true, std::memory_order_relaxed);
+    std::string req;
+    {
+        std::lock_guard<std::mutex> lock(g_corePrefMutex);
+        req = g_dualCorePref;
+    }
     int outArr[5] = {0, 240, 160, 240, 160};
-    const bool ok0 = loadRomIntoSlot(0, topRom, topSave, outArr[1], outArr[2]);
-    const bool ok1 = loadRomIntoSlot(1, botRom, botSave, outArr[3], outArr[4]);
+    bool ok0 = false, ok1 = false;
+    if (req == "vbam") {
+        ok0 = tryLoadVbamIntoSlot(0, topRom, topSave, false, outArr[1], outArr[2]);
+        if (ok0) {
+            ok1 = tryLoadVbamIntoSlot(1, botRom, botSave, true, outArr[3], outArr[4]);
+        }
+        if (!(ok0 && ok1)) {
+            LOGW("Dual mode VBA-M load incomplete (slot0=%d slot1=%d). Note: Android linker may restrict isolated copy dlopen or libretro lacks SIO cable bridge. Falling back to mGBA.",
+                 ok0 ? 1 : 0, ok1 ? 1 : 0);
+            g_rt.slots[0].vbam.unloadGame();
+            g_rt.slots[1].vbam.unloadGame();
+            g_rt.slots[0].useVbam = false;
+            g_rt.slots[1].useVbam = false;
+            ok0 = false;
+            ok1 = false;
+        } else {
+            LOGW("Dual mode is now running two isolated VBA-M libretro instances! Note: standard libretro does not expose VBA-M internal SIO link cable hooks between instances.");
+        }
+    }
+    if (!ok0) ok0 = loadRomIntoSlot(0, topRom, topSave, outArr[1], outArr[2]);
+    if (!ok1) ok1 = loadRomIntoSlot(1, botRom, botSave, outArr[3], outArr[4]);
     outArr[0] = (ok0 && ok1) ? 1 : 0;
+    resolveCoreBackend(true);
     g_rt.activeAudioSlot.store(0, std::memory_order_relaxed);
     LOGI("nativeLoadDualRoms result=%d top=%s (%dx%d) bottom=%s (%dx%d)",
          outArr[0], topRom.c_str(), outArr[1], outArr[2], botRom.c_str(), outArr[3], outArr[4]);
+    dumpFullStateToLog("nativeLoadDualRoms");
 
     jintArray result = env->NewIntArray(5);
     env->SetIntArrayRegion(result, 0, 5, outArr);
@@ -2257,8 +2539,13 @@ Java_com_alphagba_emu_MainActivity_nativeStartDualLoop(JNIEnv* /*env*/, jobject 
     LOGI("nativeStartDualLoop called");
     stopLoopInternal();
     resolveCoreBackend(true);
-    attachDualLockstep();
+    if (!g_rt.slots[0].useVbam && !g_rt.slots[1].useVbam) {
+        attachDualLockstep();
+    } else {
+        LOGI("Skipping mGBA LinkBroker/lockstep attach because dual slots are running VBA-M.");
+    }
     startAudioEngine();
+    dumpFullStateToLog("nativeStartDualLoop");
     for (int i = 0; i < 2; ++i) {
         g_rt.slots[i].paused.store(false, std::memory_order_release);
         g_rt.slots[i].running.store(true, std::memory_order_release);
@@ -2277,7 +2564,7 @@ Java_com_alphagba_emu_MainActivity_nativePause(JNIEnv* /*env*/, jobject /*thiz*/
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeResume(JNIEnv* /*env*/, jobject /*thiz*/) {
     g_rt.slots[0].paused.store(false, std::memory_order_release);
-    if (g_rt.slots[1].core) {
+    if (g_rt.slots[1].core || g_rt.slots[1].useVbam) {
         g_rt.slots[1].paused.store(false, std::memory_order_release);
     }
     g_lockstep.cv.notify_all();
@@ -2286,13 +2573,17 @@ Java_com_alphagba_emu_MainActivity_nativeResume(JNIEnv* /*env*/, jobject /*thiz*
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeReset(JNIEnv* /*env*/, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(g_rt.slots[0].coreMutex);
-    if (g_rt.slots[0].core) {
+    if (g_rt.slots[0].useVbam) {
+        g_rt.slots[0].vbam.reset();
+        dumpFullStateToLog("nativeReset_vbam");
+    } else if (g_rt.slots[0].core) {
         const size_t pixelCount = static_cast<size_t>(g_rt.slots[0].videoWidth) * g_rt.slots[0].videoHeight;
         if (g_rt.slots[0].scratchBuffer.size() < pixelCount) {
             g_rt.slots[0].scratchBuffer.resize(pixelCount);
         }
         g_rt.slots[0].core->setVideoBuffer(g_rt.slots[0].core, g_rt.slots[0].scratchBuffer.data(), g_rt.slots[0].videoWidth);
         g_rt.slots[0].core->reset(g_rt.slots[0].core);
+        dumpFullStateToLog("nativeReset_mgba");
     }
 }
 
@@ -2309,8 +2600,13 @@ Java_com_alphagba_emu_MainActivity_nativeUnload(JNIEnv* /*env*/, jobject /*thiz*
     stopAudioEngine();
     stopLoopInternal();
     detachDualLockstep();
+    dumpFullStateToLog("nativeUnload");
     for (int i = 0; i < 2; ++i) {
         std::lock_guard<std::mutex> lock(g_rt.slots[i].coreMutex);
+        if (g_rt.slots[i].useVbam || g_rt.slots[i].vbam.isGameLoaded()) {
+            g_rt.slots[i].vbam.unloadGame();
+            g_rt.slots[i].useVbam = false;
+        }
         if (g_rt.slots[i].core) {
             g_rt.slots[i].core->deinit(g_rt.slots[i].core);
             g_rt.slots[i].core = nullptr;
@@ -2343,6 +2639,12 @@ Java_com_alphagba_emu_MainActivity_nativeSetSlotKeys(JNIEnv* /*env*/, jobject /*
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSaveState(JNIEnv* /*env*/, jobject /*thiz*/, jint slot) {
     std::lock_guard<std::mutex> lock(g_rt.slots[0].coreMutex);
+    if (g_rt.slots[0].useVbam) {
+        const std::string path = g_rt.slots[0].saveDir + "/" + g_rt.slots[0].romBase + ".vbam.ss" + std::to_string(slot);
+        const bool ok = g_rt.slots[0].vbam.saveStateToFile(path);
+        if (ok) g_rt.slots[0].pendingThumbSlot.store(slot, std::memory_order_relaxed);
+        return ok ? JNI_TRUE : JNI_FALSE;
+    }
     if (!g_rt.slots[0].core) return JNI_FALSE;
     const bool ok = mCoreSaveState(g_rt.slots[0].core, slot, SAVESTATE_ALL);
     if (ok) g_rt.slots[0].pendingThumbSlot.store(slot, std::memory_order_relaxed);
@@ -2353,6 +2655,12 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSaveSlotState(JNIEnv* /*env*/, jobject /*thiz*/, jint coreSlot, jint stateSlot) {
     const int idx = (coreSlot == 1) ? 1 : 0;
     std::lock_guard<std::mutex> lock(g_rt.slots[idx].coreMutex);
+    if (g_rt.slots[idx].useVbam) {
+        const std::string path = g_rt.slots[idx].saveDir + "/" + g_rt.slots[idx].romBase + ".vbam.ss" + std::to_string(stateSlot);
+        const bool ok = g_rt.slots[idx].vbam.saveStateToFile(path);
+        if (ok) g_rt.slots[idx].pendingThumbSlot.store(stateSlot, std::memory_order_relaxed);
+        return ok ? JNI_TRUE : JNI_FALSE;
+    }
     if (!g_rt.slots[idx].core) return JNI_FALSE;
     const bool ok = mCoreSaveState(g_rt.slots[idx].core, stateSlot, SAVESTATE_ALL);
     if (ok) g_rt.slots[idx].pendingThumbSlot.store(stateSlot, std::memory_order_relaxed);
@@ -2362,6 +2670,10 @@ Java_com_alphagba_emu_MainActivity_nativeSaveSlotState(JNIEnv* /*env*/, jobject 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_alphagba_emu_MainActivity_nativeLoadState(JNIEnv* /*env*/, jobject /*thiz*/, jint slot) {
     std::lock_guard<std::mutex> lock(g_rt.slots[0].coreMutex);
+    if (g_rt.slots[0].useVbam) {
+        const std::string path = g_rt.slots[0].saveDir + "/" + g_rt.slots[0].romBase + ".vbam.ss" + std::to_string(slot);
+        return g_rt.slots[0].vbam.loadStateFromFile(path) ? JNI_TRUE : JNI_FALSE;
+    }
     if (!g_rt.slots[0].core) return JNI_FALSE;
     return mCoreLoadState(g_rt.slots[0].core, slot, SAVESTATE_ALL) ? JNI_TRUE : JNI_FALSE;
 }
@@ -2370,6 +2682,10 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_alphagba_emu_MainActivity_nativeLoadSlotState(JNIEnv* /*env*/, jobject /*thiz*/, jint coreSlot, jint stateSlot) {
     const int idx = (coreSlot == 1) ? 1 : 0;
     std::lock_guard<std::mutex> lock(g_rt.slots[idx].coreMutex);
+    if (g_rt.slots[idx].useVbam) {
+        const std::string path = g_rt.slots[idx].saveDir + "/" + g_rt.slots[idx].romBase + ".vbam.ss" + std::to_string(stateSlot);
+        return g_rt.slots[idx].vbam.loadStateFromFile(path) ? JNI_TRUE : JNI_FALSE;
+    }
     if (!g_rt.slots[idx].core) return JNI_FALSE;
     return mCoreLoadState(g_rt.slots[idx].core, stateSlot, SAVESTATE_ALL) ? JNI_TRUE : JNI_FALSE;
 }
@@ -2377,6 +2693,10 @@ Java_com_alphagba_emu_MainActivity_nativeLoadSlotState(JNIEnv* /*env*/, jobject 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_alphagba_emu_MainActivity_nativeFlushBatterySave(JNIEnv* /*env*/, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(g_rt.slots[0].coreMutex);
+    if (g_rt.slots[0].useVbam) {
+        g_rt.slots[0].vbam.saveBatterySave();
+        return JNI_TRUE;
+    }
     return g_rt.slots[0].core ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -2760,11 +3080,9 @@ Java_com_alphagba_emu_MainActivity_nativeLanGetStatus(
     return arr;
 }
 
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_alphagba_emu_MainActivity_nativeGetLinkDebugInfo(
-    JNIEnv* env,
-    jobject /*thiz*/) {
-    char buf[4096] = {0};
+namespace {
+std::string buildFullDebugInfoJson() {
+    char buf[8192] = {0};
     size_t pos = 0;
     auto append = [&](const char* fmt, ...) {
         if (pos >= sizeof(buf) - 1) return;
@@ -2782,6 +3100,10 @@ Java_com_alphagba_emu_MainActivity_nativeGetLinkDebugInfo(
     const char* mode = "NONE";
     if (lanActive) {
         mode = "LAN_GBA";
+    } else if (g_rt.slots[0].useVbam && g_rt.slots[1].useVbam) {
+        mode = "DUAL_VBAM_ISOLATED";
+    } else if (g_rt.slots[0].useVbam) {
+        mode = "SINGLE_VBAM";
     } else if (g_lockstep.active && g_lockstep.isGba) {
         mode = "DUAL_GBA_BROKER";
     } else if (g_lockstep.active && !g_lockstep.isGba) {
@@ -2791,10 +3113,19 @@ Java_com_alphagba_emu_MainActivity_nativeGetLinkDebugInfo(
     std::string reqCoreSnap, actCoreSnap;
     {
         std::lock_guard<std::mutex> lock(g_corePrefMutex);
-        reqCoreSnap = g_lockstep.active ? g_dualCorePref : g_singleCorePref;
+        reqCoreSnap = g_lastLoadWasDual.load(std::memory_order_relaxed) ? g_dualCorePref : g_singleCorePref;
         actCoreSnap = g_activeCoreName;
     }
-    append("{\"mode\":\"%s\",\"reqCore\":\"%s\",\"activeCore\":\"%s\",\"vbamReady\":%s", mode, reqCoreSnap.c_str(), actCoreSnap.c_str(), g_vbamHost.isLoaded() ? "true" : "false");
+    append("{\"mode\":\"%s\",\"reqCore\":\"%s\",\"activeCore\":\"%s\",\"vbamReady\":%s,"
+           "\"audioSlot\":%d,\"sr\":%d,\"muted\":%s,\"vol\":%.2f,\"spdSet\":%.2f,\"fsMode\":%d",
+           mode, reqCoreSnap.c_str(), actCoreSnap.c_str(),
+           g_rt.slots[0].vbam.isLoaded() ? "true" : "false",
+           g_rt.activeAudioSlot.load(std::memory_order_relaxed),
+           g_rt.activeSampleRate.load(std::memory_order_relaxed),
+           g_rt.audioMuted.load(std::memory_order_relaxed) ? "true" : "false",
+           g_rt.audioVolume.load(std::memory_order_relaxed),
+           g_rt.speedMultiplier.load(std::memory_order_relaxed),
+           g_rt.frameskipMode.load(std::memory_order_relaxed));
 
     // Middleman / Broker snapshot
     {
@@ -2854,22 +3185,45 @@ Java_com_alphagba_emu_MainActivity_nativeGetLinkDebugInfo(
                d.outQueueSize, d.rxQueueSize);
     }
 
-    // Per-slot instance snapshots
+    // Per-slot instance snapshots (both mGBA and VBA-M)
     append(",\"slots\":[");
     for (int i = 0; i < 2; ++i) {
         if (i > 0) append(",");
         const auto& s = g_rt.slots[i];
-        const bool loaded = (s.core != nullptr);
-        append("{\"slot\":%d,\"loaded\":%s,\"run\":%s,\"pause\":%s,\"fps\":%.1f,\"spd\":%.2f,\"fc\":%llu",
+        const bool loaded = s.useVbam ? s.vbam.isGameLoaded() : (s.core != nullptr);
+        append("{\"slot\":%d,\"backend\":\"%s\",\"loaded\":%s,\"run\":%s,\"pause\":%s,"
+               "\"fps\":%.1f,\"spd\":%.2f,\"fc\":%llu,\"keys\":\"0x%04X\",\"size\":\"%ux%u\"",
                i,
+               s.useVbam ? "vbam" : "mgba",
                loaded ? "true" : "false",
                s.running.load(std::memory_order_relaxed) ? "true" : "false",
                s.paused.load(std::memory_order_relaxed) ? "true" : "false",
                s.measuredFps.load(std::memory_order_relaxed),
                s.measuredSpeed.load(std::memory_order_relaxed),
-               static_cast<unsigned long long>(s.frameCounter.load(std::memory_order_relaxed)));
+               static_cast<unsigned long long>(s.frameCounter.load(std::memory_order_relaxed)),
+               s.keyMask.load(std::memory_order_relaxed),
+               s.videoWidth,
+               s.videoHeight);
 
-        if (loaded && s.core->board) {
+        if (s.useVbam) {
+            const auto vd = s.vbam.getDebugInfo();
+            append(",\"vbam\":{\"loaded\":%s,\"game\":%s,\"iso\":%s,\"core\":\"%s %s\","
+                   "\"pix\":\"%s\",\"fps\":%.3f,\"sr\":%.1f,\"env\":%llu,\"envUnh\":%llu,"
+                   "\"runs\":%llu,\"vF\":%llu,\"aF\":%llu,\"sram\":%zu,\"ser\":%zu,\"err\":\"%s\"}",
+                   vd.loaded ? "true" : "false",
+                   vd.gameLoaded ? "true" : "false",
+                   vd.isIsolatedCopy ? "true" : "false",
+                   vd.coreName.c_str(), vd.coreVersion.c_str(),
+                   alphagba::VbamHost::pixelFormatName(vd.pixelFormat),
+                   vd.fps, vd.sampleRate,
+                   static_cast<unsigned long long>(vd.envCalls),
+                   static_cast<unsigned long long>(vd.unhandledEnvCalls),
+                   static_cast<unsigned long long>(vd.runCalls),
+                   static_cast<unsigned long long>(vd.videoFrames),
+                   static_cast<unsigned long long>(vd.audioFrames),
+                   vd.sramBytes, vd.serializeBytes,
+                   vd.lastError.c_str());
+        } else if (loaded && s.core->board) {
             const auto plat = s.core->platform(s.core);
             if (plat == mPLATFORM_GBA) {
                 auto* gba = static_cast<struct GBA*>(s.core->board);
@@ -2904,7 +3258,30 @@ Java_com_alphagba_emu_MainActivity_nativeGetLinkDebugInfo(
     }
     append("]}");
     buf[sizeof(buf) - 1] = '\0';
-    return env->NewStringUTF(buf);
+    return std::string(buf);
+}
+
+void dumpFullStateToLog(const char* reason) {
+    const std::string json = buildFullDebugInfoJson();
+    LOGI("[FULL_STATE:%s] %s", reason ? reason : "manual", json.c_str());
+}
+} // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_alphagba_emu_MainActivity_nativeGetLinkDebugInfo(
+    JNIEnv* env,
+    jobject /*thiz*/) {
+    const std::string json = buildFullDebugInfoJson();
+    return env->NewStringUTF(json.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_alphagba_emu_MainActivity_nativeDumpDebugSnapshot(
+    JNIEnv* env,
+    jobject /*thiz*/) {
+    dumpFullStateToLog("manual_dump");
+    const std::string json = buildFullDebugInfoJson();
+    return env->NewStringUTF(json.c_str());
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -2937,12 +3314,13 @@ Java_com_alphagba_emu_MainActivity_nativeGetActiveCoreInfo(
         d = g_dualCorePref;
         a = g_activeCoreName;
     }
-    const bool ready = g_vbamHost.ensureLoaded();
+    g_rt.slots[0].vbam.setLogger(vbamHostLogSink);
+    const bool ready = g_rt.slots[0].vbam.ensureLoaded(0, false, "", nullptr);
     char buf[512];
     std::snprintf(buf, sizeof(buf),
                   "{\"single\":\"%s\",\"dual\":\"%s\",\"active\":\"%s\",\"vbamReady\":%s,\"vbamErr\":\"%s\"}",
                   s.c_str(), d.c_str(), a.c_str(),
                   ready ? "true" : "false",
-                  ready ? "" : "libvbam_libretro.so not bundled");
+                  ready ? "" : g_rt.slots[0].vbam.lastError().c_str());
     return env->NewStringUTF(buf);
 }

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/services/debug_log_service.dart';
+import '../../platform/android/native_bridge.dart';
 import '../../l10n/app_localizations.dart';
 import '../widgets/app_toast.dart';
 
@@ -106,8 +107,19 @@ class _DebugLogsScreenState extends State<DebugLogsScreen> {
     final l10n = AppLocalizations.of(context)!;
     return Scaffold(
       appBar: AppBar(
-        title: Text(l10n.debugLogs),
+        title: Text('${l10n.debugLogs} (${_entries.length})'),
         actions: [
+          IconButton(
+            tooltip: 'Dump Full State',
+            icon: const Icon(Icons.bug_report_rounded),
+            onPressed: () async {
+              final snap = await NativeBridge().dumpDebugSnapshot();
+              _service.info('[UI_MANUAL_SNAPSHOT] $snap', source: 'DebugLogs');
+              await _refresh();
+              if (!mounted) return;
+              showAppNotice(context, '已打印全部实时状态到日志');
+            },
+          ),
           IconButton(
             tooltip: l10n.debugLogsRefresh,
             icon: const Icon(Icons.refresh_rounded),

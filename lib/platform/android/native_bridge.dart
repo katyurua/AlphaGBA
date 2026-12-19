@@ -122,4 +122,9 @@ class NativeBridge {
     if (!Platform.isAndroid) return '{}';
     return await methodChannel.invokeMethod<String>('getLinkDebugInfo') ?? '{}';
   }
+
+  Future<String> dumpDebugSnapshot() async {
+    if (!Platform.isAndroid) return '{}';
+    return await methodChannel.invokeMethod<String>('dumpDebugSnapshot') ?? '{}';
+  }
 }

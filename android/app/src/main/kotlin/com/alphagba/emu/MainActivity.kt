@@ -102,6 +102,7 @@ class MainActivity : FlutterActivity() {
     private external fun nativeLanStop()
     private external fun nativeLanGetStatus(): IntArray
     private external fun nativeGetLinkDebugInfo(): String
+    private external fun nativeDumpDebugSnapshot(): String
     private external fun nativeSetCorePreference(singleCore: String, dualCore: String)
     private external fun nativeGetActiveCoreInfo(): String
     private external fun nativeExtractArchive(archivePath: String, destDir: String): Array<String>
@@ -426,6 +427,9 @@ class MainActivity : FlutterActivity() {
                     }
                     "getLinkDebugInfo" -> {
                         result.success(nativeGetLinkDebugInfo())
+                    }
+                    "dumpDebugSnapshot" -> {
+                        result.success(nativeDumpDebugSnapshot())
                     }
                     "getLocalIp" -> {
                         result.success(findLocalLanIp())
