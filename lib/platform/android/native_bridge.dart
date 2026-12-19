@@ -65,6 +65,19 @@ class NativeBridge {
     return methodChannel.invokeMethod<String>('getLogs');
   }
 
+  /// 查询原生层日志记录开关状态。
+  Future<bool> getLogEnabled() async {
+    if (!Platform.isAndroid) return true;
+    final enabled = await methodChannel.invokeMethod<bool>('getLogEnabled');
+    return enabled ?? true;
+  }
+
+  /// 设置原生层日志记录开关（即时生效并持久化）。
+  Future<void> setLogEnabled(bool enabled) async {
+    if (!Platform.isAndroid) return;
+    await methodChannel.invokeMethod<void>('setLogEnabled', {'enabled': enabled});
+  }
+
   /// 清空原生层日志缓冲区。
   Future<void> clearLogs() async {
     if (!Platform.isAndroid) return;

@@ -28,12 +28,14 @@ class _DebugLogsScreenState extends State<DebugLogsScreen> {
   Timer? _refreshTimer;
   bool _refreshing = false;
   bool _saving = false;
+  bool _logEnabled = true;
   String? _logDirName;
 
   @override
   void initState() {
     super.initState();
     _loadSavedDir();
+    _loadLogEnabled();
     _refresh();
     _refreshTimer = Timer.periodic(_refreshInterval, (_) => _refresh());
   }
@@ -42,6 +44,19 @@ class _DebugLogsScreenState extends State<DebugLogsScreen> {
     final info = await NativeBridge().getLogDirectory();
     if (!mounted) return;
     setState(() => _logDirName = info?['name']);
+  }
+
+  Future<void> _loadLogEnabled() async {
+    final enabled = await NativeBridge().getLogEnabled();
+    if (!mounted) return;
+    setState(() => _logEnabled = enabled);
+  }
+
+  Future<void> _toggleLogEnabled(bool value) async {
+    setState(() => _logEnabled = value);
+    await NativeBridge().setLogEnabled(value);
+    if (!mounted) return;
+    showAppNotice(context, value ? '已开启原生日志记录' : '已关闭原生日志记录');
   }
 
   Future<bool> _pickLogDirectory() async {
@@ -214,7 +229,18 @@ class _DebugLogsScreenState extends State<DebugLogsScreen> {
           ),
         ],
       ),
-      body: _entries.isEmpty
+      body: Column(
+        children: [
+          SwitchListTile(
+            dense: true,
+            title: const Text('原生日志记录'),
+            subtitle: Text(_logEnabled ? '已开启（写入 logcat 与日志文件）' : '已关闭（跳过所有原生日志输出）'),
+            value: _logEnabled,
+            onChanged: _toggleLogEnabled,
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: _entries.isEmpty
           ? Center(
               child: Padding(
                 padding: const EdgeInsets.all(32),
@@ -262,6 +288,9 @@ class _DebugLogsScreenState extends State<DebugLogsScreen> {
                 },
               ),
             ),
+          ),
+        ],
+      ),
     );
   }
 }

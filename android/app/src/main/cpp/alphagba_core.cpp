@@ -175,8 +175,13 @@ void initLogFileLocked(const std::string& path) {
     installCrashHandler();
 }
 
+std::atomic<bool> g_logEnabled{true};
+
 // 同时写入 logcat、内存环形缓冲区与持久化日志文件，闪退后重启仍可查看。
 void logMessage(int priority, const char* fmt, ...) {
+    if (!g_logEnabled.load(std::memory_order_relaxed)) {
+        return;
+    }
     va_list args;
     va_start(args, fmt);
     char body[4096];
@@ -629,8 +634,11 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
             std::unique_lock<std::mutex> lock(g_vbamBroker.mutex);
             // Restore 0258 handshake: wait until Slave consumes packet AND runs 4096 ticks (~244us GBA time)
             // so its Serial IRQ handler loads the next SIOMLT_SEND word before Master starts the next transfer.
-            g_vbamBroker.masterWaiting.store(true, std::memory_order_release);
-            g_vbamBroker.frameBarrierCv.notify_all();
+            {
+                std::lock_guard<std::mutex> flock(g_vbamBroker.frameBarrierMutex);
+                g_vbamBroker.masterWaiting.store(true, std::memory_order_release);
+                g_vbamBroker.frameBarrierCv.notify_all();
+            }
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
             waitedOk = g_vbamBroker.cv.wait_until(lock, deadline, [xferNo]() {
                 return !g_vbamBroker.active ||
@@ -2703,7 +2711,22 @@ void emulationLoop(CoreSlot* slot) {
                 : static_cast<int64_t>(kTargetFrameDurationNs);
             nextFrameTime += std::chrono::nanoseconds(batchNs);
             if (nextFrameTime > clock::now()) {
-                std::this_thread::sleep_until(nextFrameTime);
+                if (slot->useVbam && slot->index == 1 &&
+                    g_vbamBroker.active && g_rt.slots[0].useVbam && g_rt.slots[1].useVbam) {
+                    // Wake Slot 1 immediately when Slot 0 is waiting on a broker transfer
+                    // instead of blocking Slot 0 for the remainder of Slot 1's frame sleep.
+                    std::unique_lock<std::mutex> flock(g_vbamBroker.frameBarrierMutex);
+                    g_vbamBroker.frameBarrierCv.wait_until(flock, nextFrameTime, [slot]() {
+                        return !g_vbamBroker.active ||
+                               !slot->running.load(std::memory_order_acquire) ||
+                               slot->paused.load(std::memory_order_acquire) ||
+                               g_vbamBroker.masterWaiting.load(std::memory_order_acquire) ||
+                               g_vbamBroker.queueSizeAtomic[1].load(std::memory_order_acquire) > 0 ||
+                               g_vbamBroker.postDelivWaiting[1].load(std::memory_order_acquire);
+                    });
+                } else {
+                    std::this_thread::sleep_until(nextFrameTime);
+                }
             } else {
                 nextFrameTime = clock::now();
             }
@@ -3306,6 +3329,11 @@ Java_com_alphagba_emu_MainActivity_nativeGetLogs(JNIEnv* env, jobject /*thiz*/) 
         }
     }
     return env->NewStringUTF(joined.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_alphagba_emu_MainActivity_nativeSetLogEnabled(JNIEnv* /*env*/, jobject /*thiz*/, jboolean enabled) {
+    g_logEnabled.store(enabled == JNI_TRUE, std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT void JNICALL

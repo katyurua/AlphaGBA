@@ -102,6 +102,7 @@ class MainActivity : FlutterActivity() {
     private external fun nativeClearCheats()
     private external fun nativeAddCheat(name: String, code: String)
     private external fun nativeGetMetrics(): DoubleArray
+    private external fun nativeSetLogEnabled(enabled: Boolean)
     private external fun nativeSetLogPath(path: String)
     private external fun nativeGetLogs(): String
     private external fun nativeClearLogs()
@@ -117,6 +118,7 @@ class MainActivity : FlutterActivity() {
     private val reqPickLogDir = 4109
     private val prefsName = "alphagba_prefs"
     private val keyLogTreeUri = "debug_log_tree_uri"
+    private val keyLogEnabled = "debug_log_enabled"
     private var pendingLogDirResult: MethodChannel.Result? = null
 
     private fun extractTreeDisplayName(uri: Uri): String {
@@ -196,6 +198,8 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        val logEnabled = getSharedPreferences(prefsName, MODE_PRIVATE).getBoolean(keyLogEnabled, true)
+        nativeSetLogEnabled(logEnabled)
         nativeSetLogPath(File(filesDir, "alphagba_native.log").absolutePath)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.alphagba.emu/core")
@@ -551,6 +555,19 @@ class MainActivity : FlutterActivity() {
                                 }
                             }
                         }
+                    }
+                    "getLogEnabled" -> {
+                        val enabled = getSharedPreferences(prefsName, MODE_PRIVATE).getBoolean(keyLogEnabled, true)
+                        result.success(enabled)
+                    }
+                    "setLogEnabled" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: true
+                        getSharedPreferences(prefsName, MODE_PRIVATE)
+                            .edit()
+                            .putBoolean(keyLogEnabled, enabled)
+                            .apply()
+                        nativeSetLogEnabled(enabled)
+                        result.success(null)
                     }
                     "clearLogs" -> {
                         nativeClearLogs()
