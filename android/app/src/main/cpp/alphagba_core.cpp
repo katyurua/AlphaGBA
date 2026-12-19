@@ -435,6 +435,16 @@ void callRaiseIrq(void (*fn)(struct GBA*, Arg2, Arg3), struct GBA* gba, uint32_t
     fn(gba, static_cast<Arg2>(bit), 0);
 }
 
+
+inline void pinMultiStatusBits(struct GBA* gba, int slotIdx, bool bothConnected) {
+    if (!gba || gba->sio.mode != SIO_MULTI) return;
+    uint16_t cnt = gba->memory.io[0x128 >> 1];
+    cnt = (cnt & ~0x0030u) | static_cast<uint16_t>((slotIdx & 3) << 4);
+    if (slotIdx > 0) cnt |= 0x0004u; else cnt &= ~0x0004u;
+    if (bothConnected) cnt |= 0x0008u; else cnt &= ~0x0008u;
+    gba->memory.io[0x128 >> 1] = cnt;
+}
+
 inline MiddlemanNode* nodeFromDriver(struct GBASIODriver* driver) {
     return reinterpret_cast<MiddlemanNode*>(driver);
 }
@@ -802,6 +812,7 @@ uint16_t middlemanWriteRegister(struct GBASIODriver* driver, uint32_t address, u
                  (out & 0x4000u) ? 1 : 0,
                  both ? 1 : 0);
         }
+        gba->memory.io[0x128 >> 1] = out;
         return out;
     }
 
@@ -1176,6 +1187,7 @@ uint16_t lanWriteRegister(struct GBASIODriver* driver, uint32_t address, uint16_
         out = (out & ~0x0030u) | static_cast<uint16_t>((node->role & 3) << 4);
         if (isHost) out &= ~0x0004u; else out |= 0x0004u;
         if (peerConn) out |= 0x0008u; else out &= ~0x0008u;
+        gba->memory.io[0x128 >> 1] = out;
         return out;
     }
 
@@ -1725,6 +1737,8 @@ void runInterleavedGbaStep(CoreSlot* s0, CoreSlot* s1, bool drawToWindow, int st
         // 彻底消除单帧 runLoop 造成的丢包与过期数据导致的通讯错误。
         const bool tightSync = g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1];
         if (tightSync) {
+            pinMultiStatusBits(gba0, 0, true);
+            pinMultiStatusBits(gba1, 1, true);
             if (need0 && (!need1 || g_lockstep.cycleSkew <= 0)) {
                 const uint32_t before = mTimingCurrentTime(&gba0->timing);
                 g_lockstep.stepStart[0] = before;
