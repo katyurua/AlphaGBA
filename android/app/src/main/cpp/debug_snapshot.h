@@ -25,10 +25,6 @@ std::string buildFullDebugInfoJson() {
         mode = "DUAL_VBAM_ISOLATED";
     } else if (g_rt.slots[0].useVbam) {
         mode = "SINGLE_VBAM";
-    } else if (g_lockstep.active && g_lockstep.isGba) {
-        mode = "DUAL_GBA_BROKER";
-    } else if (g_lockstep.active && !g_lockstep.isGba) {
-        mode = "DUAL_GB_LOCKSTEP";
     }
 
     std::string reqCoreSnap, actCoreSnap;
@@ -49,47 +45,9 @@ std::string buildFullDebugInfoJson() {
            g_rt.speedMultiplier.load(std::memory_order_relaxed),
            g_rt.frameskipMode.load(std::memory_order_relaxed));
 
-    // Middleman / Broker snapshot
-    {
-        std::lock_guard<std::mutex> lock(g_lockstep.mutex);
-        const auto& b = g_lockstep.broker;
-        append(",\"broker\":{\"active\":%s,\"conn\":[%d,%d],\"irqEn\":[%d,%d],"
-               "\"inFlight\":%s,\"skew\":%lld,\"activeSlot\":%d,"
-               "\"tx\":[\"0x%04X\",\"0x%04X\"],\"lastPkt\":[\"0x%04X\",\"0x%04X\"],"
-               "\"seq\":%llu,\"ackSeq\":%llu,\"xfer\":%llu,"
-               "\"masterDone\":%llu,\"slaveDeliv\":%llu,"
-               "\"qSize\":%zu,\"qDrop\":%llu,"
-               "\"txW\":[%llu,%llu],\"cntW\":[%llu,%llu],\"otherW\":[%llu,%llu]}",
-               b.active ? "true" : "false",
-               b.connected[0] ? 1 : 0, b.connected[1] ? 1 : 0,
-               b.irqEnabled[0] ? 1 : 0, b.irqEnabled[1] ? 1 : 0,
-               b.masterTransferInFlight ? "true" : "false",
-               static_cast<long long>(g_lockstep.cycleSkew),
-               g_lockstep.activeStepSlot,
-               b.txWord[0], b.txWord[1],
-               b.lastPacket[0], b.lastPacket[1],
-               static_cast<unsigned long long>(b.packetSeq),
-               static_cast<unsigned long long>(b.slaveAckSeq),
-               static_cast<unsigned long long>(b.xferCount),
-               static_cast<unsigned long long>(b.masterDoneCount),
-               static_cast<unsigned long long>(b.slaveDeliverCount),
-               b.slaveQueue.size(),
-               static_cast<unsigned long long>(b.queueDropCount),
-               static_cast<unsigned long long>(b.txWriteCount[0]),
-               static_cast<unsigned long long>(b.txWriteCount[1]),
-               static_cast<unsigned long long>(b.cntWriteCount[0]),
-               static_cast<unsigned long long>(b.cntWriteCount[1]),
-               static_cast<unsigned long long>(b.otherRegWriteCount[0]),
-               static_cast<unsigned long long>(b.otherRegWriteCount[1]));
-
-        append(",\"gbLockstep\":{\"cycles\":[%lld,%lld],\"wait\":%d,\"sigSeq\":%llu,\"attached\":[%d,%d]}",
-               static_cast<long long>(g_lockstep.totalCycles[0]),
-               static_cast<long long>(g_lockstep.totalCycles[1]),
-               g_lockstep.waitingCount,
-               static_cast<unsigned long long>(g_lockstep.signalSeq),
-               g_lockstep.nodeAttached[0] ? 1 : 0,
-               g_lockstep.nodeAttached[1] ? 1 : 0);
-    }
+    // Deprecated mGBA dual-instance broker/lockstep removed; keep JSON keys for UI compatibility.
+    append(",\"broker\":{\"active\":false,\"conn\":[0,0],\"irqEn\":[0,0],\"inFlight\":false,\"skew\":0,\"activeSlot\":-1,\"tx\":[\"0xFFFF\",\"0xFFFF\"],\"lastPkt\":[\"0xFFFF\",\"0xFFFF\"],\"seq\":0,\"ackSeq\":0,\"xfer\":0,\"masterDone\":0,\"slaveDeliv\":0,\"qSize\":0,\"qDrop\":0,\"txW\":[0,0],\"cntW\":[0,0],\"otherW\":[0,0]}");
+    append(",\"gbLockstep\":{\"cycles\":[0,0],\"wait\":0,\"sigSeq\":0,\"attached\":[0,0]}");
 
     // LAN snapshot
     {
@@ -159,12 +117,8 @@ std::string buildFullDebugInfoJson() {
             if (plat == mPLATFORM_GBA) {
                 auto* gba = static_cast<struct GBA*>(s.core->board);
                 const uint16_t* io = gba->memory.io;
-                const bool evSched = lanActive && i == 0
-                    ? g_lan.node.eventScheduled
-                    : g_lockstep.gbaNodes[i].eventScheduled;
-                const bool txPend = lanActive && i == 0
-                    ? g_lan.node.transferPending
-                    : g_lockstep.gbaNodes[i].transferPending;
+                const bool evSched = lanActive && i == 0 ? g_lan.node.eventScheduled : false;
+                const bool txPend = lanActive && i == 0 ? g_lan.node.transferPending : false;
                 append(",\"plat\":\"GBA\",\"sioMode\":%d,"
                        "\"SIOCNT\":\"0x%04X\",\"RCNT\":\"0x%04X\",\"SEND\":\"0x%04X\","
                        "\"MULTI\":[\"0x%04X\",\"0x%04X\",\"0x%04X\",\"0x%04X\"],"
@@ -177,8 +131,8 @@ std::string buildFullDebugInfoJson() {
                        io[0x200 >> 1], io[0x202 >> 1], io[0x208 >> 1] & 1u,
                        evSched ? "true" : "false",
                        txPend ? "true" : "false",
-                       static_cast<unsigned long long>(g_lockstep.gbaNodes[i].lastSeenSeq),
-                       static_cast<unsigned long long>(g_lockstep.gbaNodes[i].pendingAckSeq));
+                       0ULL,
+                       0ULL);
             } else if (plat == mPLATFORM_GB) {
                 auto* gb = static_cast<struct GB*>(s.core->board);
                 append(",\"plat\":\"GB\",\"SB\":\"0x%02X\",\"SC\":\"0x%02X\"",

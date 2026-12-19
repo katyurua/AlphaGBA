@@ -243,7 +243,7 @@ std::string buildFullDebugInfoJson();
 void dumpFullStateToLog(const char* reason);
 
 
-#include "mgba_link_broker.h"
+#include "lan_link_driver.h"
 
 #include "audio_engine.h"
 
@@ -423,63 +423,9 @@ void runSingleVbamStepWindowed(CoreSlot* slot, bool drawToWindow, uint64_t& post
     pumpVbamAudio(*slot, steps);
 }
 
-void logSioModeIfChanged(CoreSlot* slot) {
-    if (!slot->core || slot->core->platform(slot->core) != mPLATFORM_GBA) return;
-    auto* gba = static_cast<struct GBA*>(slot->core->board);
-    if (gba && static_cast<int>(gba->sio.mode) != slot->lastSioMode) {
-        const int prevMode = slot->lastSioMode;
-        slot->lastSioMode = static_cast<int>(gba->sio.mode);
-        const uint16_t* io = gba->memory.io;
-        LOGI("Slot %d SIO mode changed: %d -> %d (SIOCNT=0x%04X RCNT=0x%04X SEND=0x%04X IE=0x%04X IME=%u)",
-             slot->index,
-             prevMode,
-             slot->lastSioMode,
-             io[0x128 >> 1],
-             io[0x134 >> 1],
-             io[0x12A >> 1],
-             io[0x200 >> 1],
-             io[0x208 >> 1] & 1u);
-    }
-}
-
 void logSlotHeartbeat(CoreSlot* slot, double fps, double spd, uint64_t totalFrames, uint64_t postedFrames, int& windowLockFailCount) {
     const uint16_t keys = slot->keyMask.load(std::memory_order_relaxed);
-    if (g_lockstep.active && g_lockstep.isGba && slot->core && slot->core->platform(slot->core) == mPLATFORM_GBA) {
-        auto* gba = static_cast<struct GBA*>(slot->core->board);
-        const uint16_t* io = gba->memory.io;
-        LOGD("[Heartbeat Slot %d] fps=%.1f (%.2fx) frames=%llu posted=%llu sioMode=%d SIOCNT=0x%04X RCNT=0x%04X SEND=0x%04X MULTI=[0x%04X,0x%04X] IE=0x%04X IF=0x%04X IME=%u keys=0x%04X",
-             slot->index,
-             fps,
-             spd,
-             static_cast<unsigned long long>(totalFrames),
-             static_cast<unsigned long long>(postedFrames),
-             static_cast<int>(gba->sio.mode),
-             io[0x128 >> 1],
-             io[0x134 >> 1],
-             io[0x12A >> 1],
-             io[0x120 >> 1],
-             io[0x122 >> 1],
-             io[0x200 >> 1],
-             io[0x202 >> 1],
-             io[0x208 >> 1] & 1u,
-             keys);
-        if (slot->index == 0) {
-            std::lock_guard<std::mutex> block(g_lockstep.mutex);
-            LOGD("[Broker] conn=[%d,%d] xfer=%llu seq=%llu masterDone=%llu slaveDeliver=%llu q=%zu qDrop=%llu tx=[0x%04X,0x%04X] last=[0x%04X,0x%04X]",
-                 g_lockstep.broker.connected[0] ? 1 : 0,
-                 g_lockstep.broker.connected[1] ? 1 : 0,
-                 static_cast<unsigned long long>(g_lockstep.broker.xferCount),
-                 static_cast<unsigned long long>(g_lockstep.broker.packetSeq),
-                 static_cast<unsigned long long>(g_lockstep.broker.masterDoneCount),
-                 static_cast<unsigned long long>(g_lockstep.broker.slaveDeliverCount),
-                 g_lockstep.broker.slaveQueue.size(),
-                 static_cast<unsigned long long>(g_lockstep.broker.queueDropCount),
-                 g_lockstep.broker.txWord[0],
-                 g_lockstep.broker.txWord[1],
-                 g_lockstep.broker.lastPacket[0],
-                 g_lockstep.broker.lastPacket[1]);
-        }
-    } else if (slot->useVbam) {
+ else if (slot->useVbam) {
         const auto d = slot->vbam.getDebugInfo();
         LOGD("[Heartbeat VBA-M Slot %d] fps=%.1f (%.2fx) frames=%llu posted=%llu keys=0x%04X runs=%llu vFrames=%llu aFrames=%llu %ux%u pix=%s sr=%.1f env=%llu/%llu",
              slot->index,
@@ -514,147 +460,6 @@ void logSlotHeartbeat(CoreSlot* slot, double fps, double spd, uint64_t totalFram
     }
 }
 
-void runInterleavedGbaStep(CoreSlot* s0, CoreSlot* s1, bool drawToWindow, int steps, uint64_t& posted0, uint64_t& posted1, int& fail0, int& fail1) {
-    struct mCore* c0 = s0->core;
-    struct mCore* c1 = s1->core;
-    auto* gba0 = static_cast<struct GBA*>(c0->board);
-    auto* gba1 = static_cast<struct GBA*>(c1->board);
-    if (!gba0 || !gba1) return;
-
-    c0->setKeys(c0, s0->keyMask.load(std::memory_order_relaxed));
-    c1->setKeys(c1, s1->keyMask.load(std::memory_order_relaxed));
-    logSioModeIfChanged(s0);
-    logSioModeIfChanged(s1);
-
-    ANativeWindow_Buffer buf0{}, buf1{};
-    bool locked0 = false, locked1 = false;
-    if (drawToWindow) {
-        s0->windowMutex.lock();
-        if (s0->window && ANativeWindow_lock(s0->window, &buf0, nullptr) == 0) {
-            locked0 = true;
-            c0->setVideoBuffer(c0, static_cast<color_t*>(buf0.bits), static_cast<size_t>(buf0.stride));
-        } else {
-            if (s0->window) ++fail0;
-            s0->windowMutex.unlock();
-        }
-        s1->windowMutex.lock();
-        if (s1->window && ANativeWindow_lock(s1->window, &buf1, nullptr) == 0) {
-            locked1 = true;
-            c1->setVideoBuffer(c1, static_cast<color_t*>(buf1.bits), static_cast<size_t>(buf1.stride));
-        } else {
-            if (s1->window) ++fail1;
-            s1->windowMutex.unlock();
-        }
-    }
-    if (!locked0) {
-        if (s0->scratchBuffer.size() < static_cast<size_t>(s0->videoWidth) * s0->videoHeight) {
-            s0->scratchBuffer.resize(static_cast<size_t>(s0->videoWidth) * s0->videoHeight);
-        }
-        c0->setVideoBuffer(c0, s0->scratchBuffer.data(), s0->videoWidth);
-    }
-    if (!locked1) {
-        if (s1->scratchBuffer.size() < static_cast<size_t>(s1->videoWidth) * s1->videoHeight) {
-            s1->scratchBuffer.resize(static_cast<size_t>(s1->videoWidth) * s1->videoHeight);
-        }
-        c1->setVideoBuffer(c1, s1->scratchBuffer.data(), s1->videoWidth);
-    }
-
-    const uint32_t fc0 = c0->frameCounter(c0);
-    const uint32_t fc1 = c1->frameCounter(c1);
-    const uint32_t start0 = mTimingCurrentTime(&gba0->timing);
-    const uint32_t start1 = mTimingCurrentTime(&gba1->timing);
-    constexpr uint32_t kMaxFrameCycles = 350000u;
-
-    while (s0->running.load(std::memory_order_relaxed) &&
-           s1->running.load(std::memory_order_relaxed)) {
-        const bool need0 = (c0->frameCounter(c0) == fc0) && ((mTimingCurrentTime(&gba0->timing) - start0) < kMaxFrameCycles);
-        const bool need1 = (c1->frameCounter(c1) == fc1) && ((mTimingCurrentTime(&gba1->timing) - start1) < kMaxFrameCycles);
-        if (!need0 && !need1) break;
-
-        // 当双端均已进入 SIO_MULTI 联机模式时，切换为指令级精确锁步（step），
-        // 确保 Master 每次传输完成时 Slave 已同步执行完上一轮 SIO 中断并更新了 0x12A，
-        // 彻底消除单帧 runLoop 造成的丢包与过期数据导致的通讯错误。
-        const bool tightSync = g_lockstep.broker.connected[0] && g_lockstep.broker.connected[1];
-        if (tightSync) {
-            pinMultiStatusBits(gba0, 0, true);
-            pinMultiStatusBits(gba1, 1, true);
-            if (need0 && (!need1 || g_lockstep.cycleSkew <= 0)) {
-                const uint32_t before = mTimingCurrentTime(&gba0->timing);
-                g_lockstep.stepStart[0] = before;
-                g_lockstep.activeStepSlot = 0;
-                for (int k = 0; k < 16 && (!need1 || g_lockstep.cycleSkew <= 0); ++k) {
-                    const uint32_t b = mTimingCurrentTime(&gba0->timing);
-                    c0->step(c0);
-                    const uint32_t a = mTimingCurrentTime(&gba0->timing);
-                    g_lockstep.cycleSkew += static_cast<int32_t>(a - b);
-                    if (c0->frameCounter(c0) != fc0) break;
-                    if (!g_lockstep.broker.connected[0] || !g_lockstep.broker.connected[1]) break;
-                }
-                g_lockstep.activeStepSlot = -1;
-            } else {
-                const uint32_t before = mTimingCurrentTime(&gba1->timing);
-                g_lockstep.stepStart[1] = before;
-                g_lockstep.activeStepSlot = 1;
-                for (int k = 0; k < 16 && (!need0 || g_lockstep.cycleSkew > 0); ++k) {
-                    const uint32_t b = mTimingCurrentTime(&gba1->timing);
-                    c1->step(c1);
-                    const uint32_t a = mTimingCurrentTime(&gba1->timing);
-                    g_lockstep.cycleSkew -= static_cast<int32_t>(a - b);
-                    if (c1->frameCounter(c1) != fc1) break;
-                    if (!g_lockstep.broker.connected[0] || !g_lockstep.broker.connected[1]) break;
-                }
-                g_lockstep.activeStepSlot = -1;
-            }
-        } else {
-            if (need0 && (!need1 || g_lockstep.cycleSkew <= 0)) {
-                const uint32_t before = mTimingCurrentTime(&gba0->timing);
-                g_lockstep.stepStart[0] = before;
-                g_lockstep.activeStepSlot = 0;
-                c0->runLoop(c0);
-                g_lockstep.activeStepSlot = -1;
-                const uint32_t after = mTimingCurrentTime(&gba0->timing);
-                g_lockstep.cycleSkew += static_cast<int32_t>(after - before);
-            } else {
-                const uint32_t before = mTimingCurrentTime(&gba1->timing);
-                g_lockstep.stepStart[1] = before;
-                g_lockstep.activeStepSlot = 1;
-                c1->runLoop(c1);
-                g_lockstep.activeStepSlot = -1;
-                const uint32_t after = mTimingCurrentTime(&gba1->timing);
-                g_lockstep.cycleSkew -= static_cast<int32_t>(after - before);
-            }
-        }
-    }
-
-    auto finishPost = [](CoreSlot* s, ANativeWindow_Buffer& buf, uint64_t& postedFrames) {
-        auto* pixels = static_cast<uint32_t*>(buf.bits);
-        const int32_t maxH = buf.height < static_cast<int32_t>(s->videoHeight) ? buf.height : static_cast<int32_t>(s->videoHeight);
-        const int32_t maxW = buf.width < static_cast<int32_t>(s->videoWidth) ? buf.width : static_cast<int32_t>(s->videoWidth);
-        for (int32_t y = 0; y < maxH; ++y) {
-            fillOpaqueAlphaRow(pixels + y * buf.stride, maxW);
-        }
-        const int thumbSlot = s->pendingThumbSlot.exchange(0, std::memory_order_relaxed);
-        if (thumbSlot > 0 && !s->saveDir.empty() && !s->romBase.empty()) {
-            const std::string thumbPath = s->saveDir + "/" + s->romBase + ".ss" + std::to_string(thumbSlot) + ".bmp";
-            writeBmpThumbnail(thumbPath, pixels, maxW, maxH, buf.stride);
-        }
-        if (s->paused.load(std::memory_order_relaxed)) {
-            s->lastFrame.resize(static_cast<size_t>(maxW) * maxH);
-            for (int32_t y = 0; y < maxH; ++y) {
-                std::memcpy(s->lastFrame.data() + y * maxW, pixels + y * buf.stride, static_cast<size_t>(maxW) * 4);
-            }
-        }
-        ANativeWindow_unlockAndPost(s->window);
-        s->windowMutex.unlock();
-        ++postedFrames;
-    };
-
-    if (locked0) finishPost(s0, buf0, posted0);
-    if (locked1) finishPost(s1, buf1, posted1);
-
-    pumpAudioSamples(*s0, c0, steps);
-    pumpAudioSamples(*s1, c1, steps);
-}
 
 void emulationLoop(CoreSlot* slot) {
     using clock = std::chrono::steady_clock;
@@ -663,9 +468,7 @@ void emulationLoop(CoreSlot* slot) {
     int emulatedFramesInWindow = 0;
     uint64_t totalFrames = 0;
     uint64_t postedFrames = 0;
-    uint64_t postedFrames1 = 0;
     int windowLockFailCount = 0;
-    int windowLockFailCount1 = 0;
     auto nextFrameTime = clock::now();
 
     LOGI("Emulation thread started for slot %d (backend=%s speed=%.2fx fsMode=%d lockstep=%d)",
@@ -673,17 +476,8 @@ void emulationLoop(CoreSlot* slot) {
          slot->useVbam ? "VBA-M" : "mGBA",
          g_rt.speedMultiplier.load(std::memory_order_relaxed),
          g_rt.frameskipMode.load(std::memory_order_relaxed),
-         g_lockstep.active ? 1 : 0);
+         0);
     while (slot->running.load(std::memory_order_acquire)) {
-        // 单线程周期交错模式：仅 mGBA GBA 双屏联机由 Slot 0 统一驱动；VBA-M 使用双线程 FIFO 锁步并行运行
-        if (slot->index == 1 &&
-            g_lockstep.active && g_lockstep.isGba &&
-            g_rt.slots[0].running.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
-            nextFrameTime = clock::now();
-            continue;
-        }
-
         if (slot->paused.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
             nextFrameTime = clock::now();
@@ -698,38 +492,7 @@ void emulationLoop(CoreSlot* slot) {
             steps = fsMode + 1;
         }
 
-        const bool interleavedDual =
-            !slot->useVbam &&
-            !g_rt.slots[1].useVbam &&
-            (slot->index == 0) &&
-            g_lockstep.active &&
-            g_lockstep.isGba &&
-            g_rt.slots[1].running.load(std::memory_order_acquire) &&
-            !g_rt.slots[1].paused.load(std::memory_order_acquire);
-
-        if (interleavedDual) {
-            CoreSlot* s1 = &g_rt.slots[1];
-            std::lock_guard<std::mutex> lock0(slot->coreMutex);
-            std::lock_guard<std::mutex> lock1(s1->coreMutex);
-            if (!slot->core || !s1->core) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(8));
-                continue;
-            }
-            for (int s = 0; s < steps; ++s) {
-                if (!slot->running.load(std::memory_order_acquire) ||
-                    slot->paused.load(std::memory_order_acquire) ||
-                    !s1->running.load(std::memory_order_acquire) ||
-                    s1->paused.load(std::memory_order_acquire)) {
-                    break;
-                }
-                const bool draw = (s == steps - 1);
-                runInterleavedGbaStep(slot, s1, draw, steps, postedFrames, postedFrames1, windowLockFailCount, windowLockFailCount1);
-                ++emulatedFramesInWindow;
-                ++totalFrames;
-                slot->frameCounter.fetch_add(1, std::memory_order_relaxed);
-                s1->frameCounter.fetch_add(1, std::memory_order_relaxed);
-            }
-        } else if (slot->useVbam) {
+        if (slot->useVbam) {
             // Strict 1-frame barrier when dual VBA-M broker is active (runs only once per frame = 60x/sec,
             // so it keeps |f0 - f1| == 0 without hurting FPS or causing LinkUpdate lock contention).
             if (g_vbamBroker.active && g_rt.slots[0].useVbam && g_rt.slots[1].useVbam) {
@@ -807,10 +570,6 @@ void emulationLoop(CoreSlot* slot) {
             }
 
             slot->core->setKeys(slot->core, slot->keyMask.load(std::memory_order_relaxed));
-            if (g_lockstep.active && g_lockstep.isGba) {
-                logSioModeIfChanged(slot);
-            }
-
             for (int s = 0; s < steps; ++s) {
                 if (!slot->running.load(std::memory_order_acquire) ||
                     slot->paused.load(std::memory_order_acquire)) {
@@ -832,15 +591,11 @@ void emulationLoop(CoreSlot* slot) {
             const double fps = emulatedFramesInWindow / elapsedSec;
             slot->measuredFps.store(fps, std::memory_order_relaxed);
             slot->measuredSpeed.store(fps / 59.7275, std::memory_order_relaxed);
-            if (interleavedDual) {
-                g_rt.slots[1].measuredFps.store(fps, std::memory_order_relaxed);
-                g_rt.slots[1].measuredSpeed.store(fps / 59.7275, std::memory_order_relaxed);
-            }
             emulatedFramesInWindow = 0;
             lastStatTime = now;
         }
 
-        const double hbInterval = g_lockstep.active ? 2.0 : 5.0;
+        const double hbInterval = 5.0;
         if (std::chrono::duration<double>(now - lastHeartbeatTime).count() >= hbInterval) {
             lastHeartbeatTime = now;
             const double fps = slot->measuredFps.load(std::memory_order_relaxed);
@@ -849,14 +604,9 @@ void emulationLoop(CoreSlot* slot) {
                 std::lock_guard<std::mutex> lock(slot->coreMutex);
                 logSlotHeartbeat(slot, fps, spd, totalFrames, postedFrames, windowLockFailCount);
             }
-            if (interleavedDual) {
-                CoreSlot* s1 = &g_rt.slots[1];
-                std::lock_guard<std::mutex> lock1(s1->coreMutex);
-                logSlotHeartbeat(s1, fps, spd, totalFrames, postedFrames1, windowLockFailCount1);
-            }
         }
 
-        if (speed < 1.5 && fsMode < 0 && !g_lockstep.active && !g_vbamBroker.active) {
+        if (speed < 1.5 && fsMode < 0 && !g_vbamBroker.active) {
             const auto targetStepNs = std::chrono::nanoseconds(static_cast<int64_t>(kTargetFrameDurationNs));
             nextFrameTime += targetStepNs;
             int catchUp = 0;
@@ -965,8 +715,6 @@ void stopSlotLoop(int idx) {
 }
 
 void stopLoopInternal() {
-    g_lockstep.aborted.store(true, std::memory_order_release);
-    g_lockstep.cv.notify_all();
     stopSlotLoop(0);
     stopSlotLoop(1);
 }
@@ -1171,7 +919,6 @@ Java_com_alphagba_emu_MainActivity_nativeLoadRom(
     jstring saveDirJ) {
     stopLoopInternal();
     detachLanLink();
-    detachDualLockstep();
 
     const char* romPathC = env->GetStringUTFChars(romPathJ, nullptr);
     const char* saveDirC = env->GetStringUTFChars(saveDirJ, nullptr);
@@ -1217,7 +964,6 @@ Java_com_alphagba_emu_MainActivity_nativeLoadDualRoms(
     jstring bottomSaveJ) {
     stopLoopInternal();
     detachLanLink();
-    detachDualLockstep();
 
     auto toStr = [env](jstring j) {
         const char* c = env->GetStringUTFChars(j, nullptr);
@@ -1283,11 +1029,10 @@ Java_com_alphagba_emu_MainActivity_nativeStartDualLoop(JNIEnv* /*env*/, jobject 
     LOGI("nativeStartDualLoop called");
     stopLoopInternal();
     resolveCoreBackend(true);
-    if (!g_rt.slots[0].useVbam && !g_rt.slots[1].useVbam) {
-        attachDualLockstep();
-    } else {
-        LOGI("Skipping mGBA LinkBroker/lockstep attach because dual slots are running VBA-M.");
+    if (g_rt.slots[0].useVbam && g_rt.slots[1].useVbam) {
         attachVbamLinkBridge();
+    } else {
+        LOGW("Dual-instance link requires VBA-M cores; mGBA dual link has been removed.");
     }
     startAudioEngine();
     dumpFullStateToLog("nativeStartDualLoop");
@@ -1302,8 +1047,6 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativePause(JNIEnv* /*env*/, jobject /*thiz*/) {
     g_rt.slots[0].paused.store(true, std::memory_order_release);
     g_rt.slots[1].paused.store(true, std::memory_order_release);
-    g_lockstep.cv.notify_all();
-    g_lockstep.broker.cv.notify_all();
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1312,7 +1055,6 @@ Java_com_alphagba_emu_MainActivity_nativeResume(JNIEnv* /*env*/, jobject /*thiz*
     if (g_rt.slots[1].core || g_rt.slots[1].useVbam) {
         g_rt.slots[1].paused.store(false, std::memory_order_release);
     }
-    g_lockstep.cv.notify_all();
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1340,12 +1082,9 @@ Java_com_alphagba_emu_MainActivity_nativeUnload(JNIEnv* /*env*/, jobject /*thiz*
     g_rt.slots[1].paused.store(true, std::memory_order_release);
     g_rt.slots[0].running.store(false, std::memory_order_release);
     g_rt.slots[1].running.store(false, std::memory_order_release);
-    g_lockstep.aborted.store(true, std::memory_order_release);
-    g_lockstep.cv.notify_all();
     stopAudioEngine();
     stopLoopInternal();
     detachVbamLinkBridge();
-    detachDualLockstep();
     dumpFullStateToLog("nativeUnload");
     for (int i = 0; i < 2; ++i) {
         std::lock_guard<std::mutex> lock(g_rt.slots[i].coreMutex);

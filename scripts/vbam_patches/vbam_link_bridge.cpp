@@ -128,6 +128,22 @@ static void startCableIpcLocal(uint16_t value) {
     if (start) {
         std::unique_lock<std::mutex> lock(g_ipc->mutex);
         if (g_ipc->active && g_ipc->numgbas > 1) {
+            // Wait for Slave to complete the previous transfer before overwriting linkdata[0]
+            // or advancing numtransfers (prevents dropped/stale packets seen at link start).
+            const uint32_t prevXfer = g_ipc->numtransfers;
+            if (prevXfer > 0) {
+                const auto prevDeadline =
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+                g_ipc->cv.wait_until(lock, prevDeadline, [prevXfer]() {
+                    return !g_ipc->active || g_ipc->slotDoneSeq[1] >= prevXfer;
+                });
+                if (!g_ipc->active) {
+                    value |= 0x0040u;
+                    UPDATE_REG(COMM_SIOCNT, value);
+                    return;
+                }
+            }
+
             g_ipc->trgbas = g_ipc->numgbas;
             g_ipc->linkcmd[0] = static_cast<uint16_t>(('M' << 8) + (value & 3u));
             g_ipc->linkdata[0] = READ16LE(&g_ioMem[COMM_SIOMLT_SEND]);
@@ -225,7 +241,7 @@ static void updateCableIpcLocal(int ticks) {
             // Master (or another player) waits briefly for slave's published word.
             std::unique_lock<std::mutex> lock(g_ipc->mutex);
             const uint32_t targetSeq = g_numTransfers;
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
             g_ipc->cv.wait_until(lock, deadline, [targetSeq, srcIdx]() {
                 return !g_ipc->active || g_ipc->slotDataSeq[srcIdx] >= targetSeq;
             });
@@ -262,6 +278,7 @@ static void updateCableIpcLocal(int ticks) {
         if (irq) {
             IF |= 0x80;
             UPDATE_REG(0x202, IF);
+            cpuNextEvent = cpuTotalTicks;
         }
 
         // Notify peer & log changes.
