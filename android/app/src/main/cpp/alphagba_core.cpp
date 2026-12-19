@@ -411,6 +411,150 @@ void resolveCoreBackend(bool isDual) {
          isDual ? 1 : 0, req.c_str(), g_activeCoreName.c_str(), s0Vbam ? 1 : 0, s1Vbam ? 1 : 0);
 }
 
+
+struct VbamLinkBroker {
+    std::mutex mutex;
+    bool active = false;
+    bool inMulti[2] = {false, false};
+    uint16_t lastSiocnt[2] = {0, 0};
+    uint16_t lastRcnt[2] = {0x8000, 0x8000};
+    uint16_t lastSend[2] = {0xFFFF, 0xFFFF};
+    uint64_t xferCount = 0;
+    uint64_t cntWrites[2] = {0, 0};
+};
+VbamLinkBroker g_vbamBroker;
+
+static uint16_t vbamPinMultiBits(int slotId, uint16_t val, bool bothConnected) {
+    val &= static_cast<uint16_t>(~0x003Cu); // clear SD/SI/ID bits
+    if (bothConnected) {
+        val |= 0x0008u; // SD = 1 (all GBAs ready)
+        if (slotId == 1) {
+            val |= 0x0004u; // SI = 1 (slave)
+            val |= 0x0010u; // ID = 1
+        }
+    } else if (slotId == 1) {
+        val |= 0x0004u | 0x0010u;
+    }
+    return val;
+}
+
+static bool vbamIsMultiMode(uint16_t siocnt, uint16_t rcnt) {
+    return ((rcnt & 0x8000u) == 0) && ((siocnt & 0x3000u) == 0x2000u);
+}
+
+static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
+    const int id = (slotId == 1) ? 1 : 0;
+    bool doXfer = false;
+    uint16_t m0 = 0xFFFF, m1 = 0xFFFF;
+    uint16_t c0Out = 0, c1Out = 0;
+    int irq0 = 0, irq1 = 0;
+    uint64_t xferNo = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(g_vbamBroker.mutex);
+        if (!g_vbamBroker.active) return;
+        g_vbamBroker.cntWrites[id]++;
+        const bool wasMulti = g_vbamBroker.inMulti[id];
+        const bool nowMulti = vbamIsMultiMode(value, g_vbamBroker.lastRcnt[id]);
+        g_vbamBroker.inMulti[id] = nowMulti;
+        const bool both = g_vbamBroker.inMulti[0] && g_vbamBroker.inMulti[1];
+
+        if (nowMulti != wasMulti) {
+            LOGI("[VBA-M Broker] slot=%d %s SIO_MULTI (both=%d SIOCNT=0x%04X RCNT=0x%04X)",
+                 id, nowMulti ? "ENTER" : "EXIT", both ? 1 : 0, value, g_vbamBroker.lastRcnt[id]);
+        }
+
+        const uint16_t pinned = vbamPinMultiBits(id, value, both);
+        g_vbamBroker.lastSiocnt[id] = pinned;
+
+        if (g_rt.slots[id].vbam.linkSetSiocnt_) {
+            g_rt.slots[id].vbam.linkSetSiocnt_(pinned);
+        }
+
+        // Master (slot 0) initiating SIO_MULTI transfer (Start bit 0x0080)
+        if (id == 0 && nowMulti && both && (value & 0x0080u)) {
+            uint16_t r0[10] = {0}, r1[10] = {0};
+            if (g_rt.slots[0].vbam.linkGetRegs_) g_rt.slots[0].vbam.linkGetRegs_(r0);
+            if (g_rt.slots[1].vbam.linkGetRegs_) g_rt.slots[1].vbam.linkGetRegs_(r1);
+            m0 = r0[2]; // SIOMLT_SEND slot 0
+            m1 = r1[2]; // SIOMLT_SEND slot 1
+            g_vbamBroker.lastSend[0] = m0;
+            g_vbamBroker.lastSend[1] = m1;
+            c0Out = vbamPinMultiBits(0, static_cast<uint16_t>(value & ~0x0080u), true);
+            c1Out = vbamPinMultiBits(1, static_cast<uint16_t>(r1[0] & ~0x0080u), true);
+            irq0 = (c0Out & 0x4000u) ? 1 : 0;
+            irq1 = (c1Out & 0x4000u) ? 1 : 0;
+            g_vbamBroker.lastSiocnt[0] = c0Out;
+            g_vbamBroker.lastSiocnt[1] = c1Out;
+            xferNo = ++g_vbamBroker.xferCount;
+            doXfer = true;
+        }
+    }
+
+    if (doXfer) {
+        if (g_rt.slots[0].vbam.linkSetMulti_) {
+            g_rt.slots[0].vbam.linkSetMulti_(m0, m1, 0xFFFFu, 0xFFFFu, c0Out, irq0);
+        }
+        if (g_rt.slots[1].vbam.linkSetMulti_) {
+            g_rt.slots[1].vbam.linkSetMulti_(m0, m1, 0xFFFFu, 0xFFFFu, c1Out, irq1);
+        }
+        if (xferNo <= 25 || (xferNo % 500 == 0)) {
+            LOGI("[VBA-M Broker] xfer#%llu P1=0x%04X P2=0x%04X siocnt=[0x%04X,0x%04X] irq=[%d,%d]",
+                 static_cast<unsigned long long>(xferNo), m0, m1, c0Out, c1Out, irq0, irq1);
+        }
+    }
+}
+
+static void vbamLinkOnRcntWrite(int slotId, uint16_t value) {
+    const int id = (slotId == 1) ? 1 : 0;
+    std::lock_guard<std::mutex> lock(g_vbamBroker.mutex);
+    if (!g_vbamBroker.active) return;
+    g_vbamBroker.lastRcnt[id] = value;
+    g_vbamBroker.inMulti[id] = vbamIsMultiMode(g_vbamBroker.lastSiocnt[id], value);
+    if (g_rt.slots[id].vbam.linkWriteIo_) {
+        g_rt.slots[id].vbam.linkWriteIo_(0x134, value);
+    }
+}
+
+static void vbamLinkOnUpdate(int /*slotId*/, int /*ticks*/) {
+    // Transfers complete synchronously when Master initiates Start bit.
+}
+
+static void attachVbamLinkBridge() {
+    std::lock_guard<std::mutex> lock(g_vbamBroker.mutex);
+    g_vbamBroker.active = false;
+    g_vbamBroker.inMulti[0] = g_vbamBroker.inMulti[1] = false;
+    g_vbamBroker.xferCount = 0;
+    g_vbamBroker.cntWrites[0] = g_vbamBroker.cntWrites[1] = 0;
+
+    if (!g_rt.slots[0].useVbam || !g_rt.slots[1].useVbam) return;
+    if (!g_rt.slots[0].vbam.hasLinkBridge() || !g_rt.slots[1].vbam.hasLinkBridge()) {
+        LOGW("[VBA-M Broker] vbam_link_* symbols missing in loaded .so (rebuild with scripts/vbam_patches).");
+        return;
+    }
+    g_rt.slots[0].vbam.linkSetCallbacks_(0, vbamLinkOnSiocntWrite, vbamLinkOnRcntWrite, vbamLinkOnUpdate);
+    g_rt.slots[1].vbam.linkSetCallbacks_(1, vbamLinkOnSiocntWrite, vbamLinkOnRcntWrite, vbamLinkOnUpdate);
+    g_rt.slots[0].vbam.linkSetConnected_(1);
+    g_rt.slots[1].vbam.linkSetConnected_(1);
+    g_vbamBroker.active = true;
+    LOGI("[VBA-M Broker] ATTACHED native vbam_link_* bridge to Slot 0 & Slot 1!");
+}
+
+static void detachVbamLinkBridge() {
+    std::lock_guard<std::mutex> lock(g_vbamBroker.mutex);
+    if (!g_vbamBroker.active) return;
+    g_vbamBroker.active = false;
+    if (g_rt.slots[0].vbam.hasLinkBridge()) {
+        g_rt.slots[0].vbam.linkSetConnected_(0);
+        g_rt.slots[0].vbam.linkSetCallbacks_(0, nullptr, nullptr, nullptr);
+    }
+    if (g_rt.slots[1].vbam.hasLinkBridge()) {
+        g_rt.slots[1].vbam.linkSetConnected_(0);
+        g_rt.slots[1].vbam.linkSetCallbacks_(1, nullptr, nullptr, nullptr);
+    }
+    LOGI("[VBA-M Broker] detached (totalXfer=%llu)", static_cast<unsigned long long>(g_vbamBroker.xferCount));
+}
+
 std::string buildFullDebugInfoJson();
 void dumpFullStateToLog(const char* reason);
 
@@ -2540,6 +2684,7 @@ Java_com_alphagba_emu_MainActivity_nativeStartDualLoop(JNIEnv* /*env*/, jobject 
         attachDualLockstep();
     } else {
         LOGI("Skipping mGBA LinkBroker/lockstep attach because dual slots are running VBA-M.");
+        attachVbamLinkBridge();
     }
     startAudioEngine();
     dumpFullStateToLog("nativeStartDualLoop");
@@ -2596,6 +2741,7 @@ Java_com_alphagba_emu_MainActivity_nativeUnload(JNIEnv* /*env*/, jobject /*thiz*
     g_lockstep.cv.notify_all();
     stopAudioEngine();
     stopLoopInternal();
+    detachVbamLinkBridge();
     detachDualLockstep();
     dumpFullStateToLog("nativeUnload");
     for (int i = 0; i < 2; ++i) {
@@ -3204,12 +3350,13 @@ std::string buildFullDebugInfoJson() {
 
         if (s.useVbam) {
             const auto vd = s.vbam.getDebugInfo();
-            append(",\"vbam\":{\"loaded\":%s,\"game\":%s,\"iso\":%s,\"core\":\"%s %s\","
+            append(",\"vbam\":{\"loaded\":%s,\"game\":%s,\"iso\":%s,\"linkBridge\":%s,\"core\":\"%s %s\","
                    "\"pix\":\"%s\",\"fps\":%.3f,\"sr\":%.1f,\"env\":%llu,\"envUnh\":%llu,"
                    "\"runs\":%llu,\"vF\":%llu,\"aF\":%llu,\"sram\":%zu,\"ser\":%zu,\"err\":\"%s\"}",
                    vd.loaded ? "true" : "false",
                    vd.gameLoaded ? "true" : "false",
                    vd.isIsolatedCopy ? "true" : "false",
+                   vd.hasLinkBridge ? "true" : "false",
                    vd.coreName.c_str(), vd.coreVersion.c_str(),
                    alphagba::VbamHost::pixelFormatName(vd.pixelFormat),
                    vd.fps, vd.sampleRate,
@@ -3220,6 +3367,14 @@ std::string buildFullDebugInfoJson() {
                    static_cast<unsigned long long>(vd.audioFrames),
                    vd.sramBytes, vd.serializeBytes,
                    vd.lastError.c_str());
+            if (s.vbam.linkGetRegs_) {
+                uint16_t r[10] = {0};
+                s.vbam.linkGetRegs_(r);
+                append(",\"SIOCNT\":\"0x%04X\",\"RCNT\":\"0x%04X\",\"SEND\":\"0x%04X\","
+                       "\"MULTI\":[\"0x%04X\",\"0x%04X\",\"0x%04X\",\"0x%04X\"],"
+                       "\"IE\":\"0x%04X\",\"IF\":\"0x%04X\",\"IME\":%u",
+                       r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]);
+            }
         } else if (loaded && s.core->board) {
             const auto plat = s.core->platform(s.core);
             if (plat == mPLATFORM_GBA) {

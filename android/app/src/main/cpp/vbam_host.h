@@ -163,6 +163,7 @@ struct VbamDebugInfo {
     uint64_t audioFrames = 0;
     size_t sramBytes = 0;
     size_t serializeBytes = 0;
+    bool hasLinkBridge = false;
     std::string lastError;
 };
 
@@ -746,6 +747,7 @@ public:
         info.audioFrames = audioFrames_;
         info.sramBytes = (gameLoaded_ && getMemorySize_) ? getMemorySize_(kVbamMemorySaveRam) : 0;
         info.serializeBytes = (gameLoaded_ && serializeSize_) ? serializeSize_() : 0;
+        info.hasLinkBridge = hasLinkBridge();
         info.lastError = lastError_;
         return info;
     }
@@ -784,6 +786,19 @@ public:
     void* (*getMemoryData_)(unsigned) = nullptr;
     size_t (*getMemorySize_)(unsigned) = nullptr;
     void (*setControllerPortDevice_)(unsigned, unsigned) = nullptr;
+    using LinkWriteFn = void (*)(int slotId, uint16_t value);
+    using LinkUpdateFn = void (*)(int slotId, int ticks);
+    void (*linkSetCallbacks_)(int, LinkWriteFn, LinkWriteFn, LinkUpdateFn) = nullptr;
+    void (*linkSetConnected_)(int) = nullptr;
+    void (*linkGetRegs_)(uint16_t*) = nullptr;
+    void (*linkSetMulti_)(uint16_t, uint16_t, uint16_t, uint16_t, uint16_t, int) = nullptr;
+    void (*linkSetSiocnt_)(uint16_t) = nullptr;
+    uint16_t (*linkReadIo_)(uint16_t) = nullptr;
+    void (*linkWriteIo_)(uint16_t, uint16_t) = nullptr;
+
+    bool hasLinkBridge() const {
+        return linkSetCallbacks_ && linkSetConnected_ && linkGetRegs_ && linkSetMulti_ && linkSetSiocnt_;
+    }
 
 private:
     void applyAvInfo(const VbamSystemAvInfo& av) {
@@ -894,6 +909,13 @@ private:
         loadOptSym("retro_get_memory_data", getMemoryData_);
         loadOptSym("retro_get_memory_size", getMemorySize_);
         loadOptSym("retro_set_controller_port_device", setControllerPortDevice_);
+        loadOptSym("vbam_link_set_callbacks", linkSetCallbacks_);
+        loadOptSym("vbam_link_set_connected", linkSetConnected_);
+        loadOptSym("vbam_link_get_regs", linkGetRegs_);
+        loadOptSym("vbam_link_set_multi", linkSetMulti_);
+        loadOptSym("vbam_link_set_siocnt", linkSetSiocnt_);
+        loadOptSym("vbam_link_read_io", linkReadIo_);
+        loadOptSym("vbam_link_write_io", linkWriteIo_);
         return ok;
     }
 
@@ -918,6 +940,13 @@ private:
         getMemoryData_ = nullptr;
         getMemorySize_ = nullptr;
         setControllerPortDevice_ = nullptr;
+        linkSetCallbacks_ = nullptr;
+        linkSetConnected_ = nullptr;
+        linkGetRegs_ = nullptr;
+        linkSetMulti_ = nullptr;
+        linkSetSiocnt_ = nullptr;
+        linkReadIo_ = nullptr;
+        linkWriteIo_ = nullptr;
     }
 
     void* handle_ = nullptr;

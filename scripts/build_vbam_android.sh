@@ -28,6 +28,14 @@ echo "Using NDK: $NDK"
 mkdir -p "$OUT_BASE/arm64-v8a" "$OUT_BASE/armeabi-v7a"
 
 LIBRETRO_DIR="$VBAM_DIR/src/libretro"
+PATCH_DIR="$ROOT_DIR/scripts/vbam_patches"
+if [ -d "$PATCH_DIR" ]; then
+  echo "Applying AlphaGBA VBA-M link bridge patches..."
+  cp -f "$PATCH_DIR/vbam_link_bridge.cpp" "$LIBRETRO_DIR/vbam_link_bridge.cpp"
+  cp -f "$PATCH_DIR/link.T" "$LIBRETRO_DIR/link.T"
+  cp -f "$PATCH_DIR/Makefile.common" "$LIBRETRO_DIR/Makefile.common"
+  cp -f "$PATCH_DIR/Android.mk" "$LIBRETRO_DIR/jni/Android.mk"
+fi
 if [ ! -d "$LIBRETRO_DIR" ]; then
   echo "ERROR: src/libretro directory not found in $VBAM_DIR" >&2
   exit 1

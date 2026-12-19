@@ -2,11 +2,13 @@
 set -euo pipefail
 
 THIRD_PARTY="android/app/src/main/cpp/third_party"
+TARGET_DIR="$THIRD_PARTY/vbam-libretro"
 mkdir -p "$THIRD_PARTY"
 
-if [ ! -d "$THIRD_PARTY/vbam-libretro" ]; then
-  git clone --depth 1 https://github.com/libretro/vbam-libretro.git "$THIRD_PARTY/vbam-libretro"
+# Fetch official VBA-M v2.2.3 source (matches user-provided visualboyadvance-m-2.2.3.zip)
+if [ ! -f "$TARGET_DIR/src/libretro/jni/Android.mk" ] || [ ! -f "$TARGET_DIR/src/core/gba/gbaLink.h" ]; then
+  rm -rf "$TARGET_DIR"
+  git clone --depth 1 --branch v2.2.3 https://github.com/visualboyadvance-m/visualboyadvance-m.git "$TARGET_DIR"
 fi
 
-echo "VBA-M libretro source ready in $THIRD_PARTY/vbam-libretro"
-echo "To build libvbam_libretro.so for Android NDK, run make inside src/libretro with platform=android-armv7 / android-arm64 and copy the resulting .so to android/app/src/main/jniLibs/<abi>/libvbam_libretro.so."
+echo "VBA-M v2.2.3 source ready in $TARGET_DIR"
