@@ -494,6 +494,9 @@ struct VbamLinkBroker {
     std::atomic<uint64_t> postDelivTicksAtomic[2]{{0}, {0}};
     std::atomic<bool> postDelivWaiting[2]{{false}, {false}};
     int updateTickAccum[2] = {0, 0};
+    std::mutex frameBarrierMutex;
+    std::condition_variable frameBarrierCv;
+    uint64_t frameDone[2] = {0, 0};
     std::deque<VbamPendingXfer> queue[2];
 };
 VbamLinkBroker g_vbamBroker;
@@ -758,6 +761,11 @@ static void attachVbamLinkBridge() {
     g_vbamBroker.postDelivWaiting[0].store(false, std::memory_order_relaxed);
     g_vbamBroker.postDelivWaiting[1].store(false, std::memory_order_relaxed);
     g_vbamBroker.updateTickAccum[0] = g_vbamBroker.updateTickAccum[1] = 0;
+    {
+        std::lock_guard<std::mutex> flock(g_vbamBroker.frameBarrierMutex);
+        g_vbamBroker.frameDone[0] = g_vbamBroker.frameDone[1] = 0;
+        g_vbamBroker.frameBarrierCv.notify_all();
+    }
     g_vbamBroker.queue[0].clear();
     g_vbamBroker.queue[1].clear();
 
@@ -805,6 +813,7 @@ static void detachVbamLinkBridge() {
     if (!g_vbamBroker.active) return;
     g_vbamBroker.active = false;
     g_vbamBroker.cv.notify_all();
+    g_vbamBroker.frameBarrierCv.notify_all();
     {
         std::lock_guard<std::mutex> ipcLock(g_vbamIpc.mutex);
         g_vbamIpc.active = false;
@@ -2470,20 +2479,26 @@ void emulationLoop(CoreSlot* slot) {
                 s1->frameCounter.fetch_add(1, std::memory_order_relaxed);
             }
         } else if (slot->useVbam) {
-            // Soft frame-lead pacing when dual VBA-M broker is active so both screens stay in lockstep.
+            // Strict 1-frame barrier when dual VBA-M broker is active (runs only once per frame = 60x/sec,
+            // so it keeps |f0 - f1| == 0 without hurting FPS or causing LinkUpdate lock contention).
             if (g_vbamBroker.active && g_rt.slots[0].useVbam && g_rt.slots[1].useVbam) {
-                const int otherIdx = (slot->index == 0) ? 1 : 0;
-                const uint64_t myF = slot->frameCounter.load(std::memory_order_relaxed);
-                const uint64_t otherF = g_rt.slots[otherIdx].frameCounter.load(std::memory_order_relaxed);
+                const int myIdx = (slot->index == 1) ? 1 : 0;
+                const int otherIdx = 1 - myIdx;
                 if (g_rt.slots[otherIdx].running.load(std::memory_order_acquire) &&
-                    !g_rt.slots[otherIdx].paused.load(std::memory_order_acquire) &&
-                    myF > otherF + 2) {
-                    std::this_thread::yield();
-                    if (slot->frameCounter.load(std::memory_order_relaxed) >
-                        g_rt.slots[otherIdx].frameCounter.load(std::memory_order_relaxed) + 3) {
-                        std::this_thread::sleep_for(std::chrono::microseconds(500));
+                    !g_rt.slots[otherIdx].paused.load(std::memory_order_acquire)) {
+                    std::unique_lock<std::mutex> flock(g_vbamBroker.frameBarrierMutex);
+                    const uint64_t myDone = g_vbamBroker.frameDone[myIdx];
+                    if (myDone > g_vbamBroker.frameDone[otherIdx]) {
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
+                        g_vbamBroker.frameBarrierCv.wait_until(flock, deadline, [myDone, otherIdx, slot]() {
+                            return !g_vbamBroker.active ||
+                                   !slot->running.load(std::memory_order_acquire) ||
+                                   slot->paused.load(std::memory_order_acquire) ||
+                                   !g_rt.slots[otherIdx].running.load(std::memory_order_acquire) ||
+                                   g_rt.slots[otherIdx].paused.load(std::memory_order_acquire) ||
+                                   g_vbamBroker.frameDone[otherIdx] >= myDone;
+                        });
                     }
-                    continue;
                 }
             }
             std::lock_guard<std::mutex> lock(slot->coreMutex);
@@ -2500,6 +2515,12 @@ void emulationLoop(CoreSlot* slot) {
                 ++emulatedFramesInWindow;
                 ++totalFrames;
                 slot->frameCounter.fetch_add(1, std::memory_order_relaxed);
+                if (g_vbamBroker.active && g_rt.slots[0].useVbam && g_rt.slots[1].useVbam) {
+                    const int myIdx = (slot->index == 1) ? 1 : 0;
+                    std::lock_guard<std::mutex> flock(g_vbamBroker.frameBarrierMutex);
+                    g_vbamBroker.frameDone[myIdx]++;
+                    g_vbamBroker.frameBarrierCv.notify_all();
+                }
             }
         } else {
             std::lock_guard<std::mutex> lock(slot->coreMutex);
