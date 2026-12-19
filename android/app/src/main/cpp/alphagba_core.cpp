@@ -552,7 +552,11 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
                  id, nowMulti ? "ENTER" : "EXIT", both ? 1 : 0, value, g_vbamBroker.lastRcnt[id]);
         }
 
-        const bool starting = (id == 0 && nowMulti && both && (value & 0x0080u));
+        const bool starting = (id == 0 &&
+                               nowMulti &&
+                               both &&
+                               (value & 0x0080u) &&
+                               g_vbamBroker.queue[0].empty());
         const uint16_t pinned = vbamPinMultiBits(
             id, starting ? value : static_cast<uint16_t>(value & ~0x0080u), both);
         g_vbamBroker.lastSiocnt[id] = pinned;
@@ -598,11 +602,10 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
                 logXfer = true;
             }
 
-            // Wake Slot 1 and wait briefly for it to consume this transfer & run its Serial IRQ handler
-            // so rapid back-to-back handshake packets (e.g. 0x8FFF -> 0xCD00) are NEVER dropped.
-            if (irq1) {
-                waitForSlave = true;
-            }
+            // Every transfer must publish the slave's next SIOMLT_SEND before the master
+            // can start another transfer.  Serial IRQ enable is protocol-dependent, so
+            // IRQ state alone is not a reliable indication that slave software is ready.
+            waitForSlave = true;
             g_vbamBroker.cv.notify_all();
         }
     }
@@ -618,13 +621,26 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
         std::unique_lock<std::mutex> lock(g_vbamBroker.mutex);
         // Restore 0258 handshake: wait until Slave consumes packet AND runs 4096 ticks (~244us GBA time)
         // so its Serial IRQ handler loads the next SIOMLT_SEND word before Master starts the next transfer.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
         g_vbamBroker.cv.wait_until(lock, deadline, [xferNo]() {
             return !g_vbamBroker.active ||
                    (g_vbamBroker.deliveredCount[1] >= xferNo &&
                     g_vbamBroker.postDelivXferAtomic[1].load(std::memory_order_acquire) >= xferNo &&
                     g_vbamBroker.postDelivTicksAtomic[1].load(std::memory_order_acquire) >= 4096);
         });
+        lock.unlock();
+
+        // Slot 1 publishes its own SIOMLT_SEND/SIOCNT snapshots to the atomics above
+        // after the post-delivery window.  Only copy those published values here; never
+        // read the other core's g_ioMem directly from the master thread.
+        {
+            std::lock_guard<std::mutex> refreshLock(g_vbamBroker.mutex);
+            if (!g_vbamBroker.active) return;
+            g_vbamBroker.cachedSend[1] =
+                g_vbamBroker.cachedSendAtomic[1].load(std::memory_order_acquire);
+            g_vbamBroker.cachedSiocnt[1] =
+                g_vbamBroker.cachedSiocntAtomic[1].load(std::memory_order_acquire);
+        }
     }
 }
 
