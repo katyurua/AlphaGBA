@@ -618,17 +618,44 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
     }
 
     if (waitForSlave) {
-        std::unique_lock<std::mutex> lock(g_vbamBroker.mutex);
-        // Restore 0258 handshake: wait until Slave consumes packet AND runs 4096 ticks (~244us GBA time)
-        // so its Serial IRQ handler loads the next SIOMLT_SEND word before Master starts the next transfer.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
-        g_vbamBroker.cv.wait_until(lock, deadline, [xferNo]() {
-            return !g_vbamBroker.active ||
-                   (g_vbamBroker.deliveredCount[1] >= xferNo &&
-                    g_vbamBroker.postDelivXferAtomic[1].load(std::memory_order_acquire) >= xferNo &&
-                    g_vbamBroker.postDelivTicksAtomic[1].load(std::memory_order_acquire) >= 4096);
-        });
-        lock.unlock();
+        bool waitedOk = false;
+        uint64_t timeoutDeliv1 = 0;
+        uint64_t timeoutPdXfer = 0;
+        uint64_t timeoutPdTicks = 0;
+        size_t timeoutQ0 = 0;
+        size_t timeoutQ1 = 0;
+        {
+            std::unique_lock<std::mutex> lock(g_vbamBroker.mutex);
+            // Restore 0258 handshake: wait until Slave consumes packet AND runs 4096 ticks (~244us GBA time)
+            // so its Serial IRQ handler loads the next SIOMLT_SEND word before Master starts the next transfer.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+            waitedOk = g_vbamBroker.cv.wait_until(lock, deadline, [xferNo]() {
+                return !g_vbamBroker.active ||
+                       (g_vbamBroker.deliveredCount[1] >= xferNo &&
+                        g_vbamBroker.postDelivXferAtomic[1].load(std::memory_order_acquire) >= xferNo &&
+                        g_vbamBroker.postDelivTicksAtomic[1].load(std::memory_order_acquire) >= 4096);
+            });
+            if (!waitedOk && g_vbamBroker.active) {
+                timeoutDeliv1 = g_vbamBroker.deliveredCount[1];
+                timeoutPdXfer = g_vbamBroker.postDelivXferAtomic[1].load(std::memory_order_acquire);
+                timeoutPdTicks = g_vbamBroker.postDelivTicksAtomic[1].load(std::memory_order_acquire);
+                timeoutQ0 = g_vbamBroker.queue[0].size();
+                timeoutQ1 = g_vbamBroker.queue[1].size();
+            }
+        }
+        if (!waitedOk) {
+            static std::atomic<uint64_t> s_timeoutCount{0};
+            const uint64_t tc = ++s_timeoutCount;
+            if (tc <= 20 || (tc % 50 == 0)) {
+                LOGW("[VBA-M Broker] WAIT_TIMEOUT#%llu xfer=#%llu deliv1=%llu pdXfer=%llu pdTicks=%llu q=[%zu,%zu]",
+                     static_cast<unsigned long long>(tc),
+                     static_cast<unsigned long long>(xferNo),
+                     static_cast<unsigned long long>(timeoutDeliv1),
+                     static_cast<unsigned long long>(timeoutPdXfer),
+                     static_cast<unsigned long long>(timeoutPdTicks),
+                     timeoutQ0, timeoutQ1);
+            }
+        }
 
         // Slot 1 publishes its own SIOMLT_SEND/SIOCNT snapshots to the atomics above
         // after the post-delivery window.  Only copy those published values here; never
@@ -709,6 +736,14 @@ static void vbamLinkOnUpdate(int slotId, int ticks) {
         g_vbamBroker.cachedSend[id] = myRegs[2];
         g_vbamBroker.cachedSiocnt[id] = myRegs[0];
         g_vbamBroker.postDelivTicks[id] += static_cast<uint64_t>(stepTicks);
+        if (id == 1 && g_vbamBroker.postDelivWaiting[1].load(std::memory_order_acquire)) {
+            const uint64_t pt = g_vbamBroker.postDelivTicksAtomic[1].fetch_add(
+                static_cast<uint64_t>(stepTicks), std::memory_order_relaxed) + static_cast<uint64_t>(stepTicks);
+            if (pt >= 4096) {
+                g_vbamBroker.postDelivWaiting[1].store(false, std::memory_order_release);
+                g_vbamBroker.cv.notify_all();
+            }
+        }
 
         if (!g_vbamBroker.queue[id].empty()) {
             VbamPendingXfer& p = g_vbamBroker.queue[id].front();
