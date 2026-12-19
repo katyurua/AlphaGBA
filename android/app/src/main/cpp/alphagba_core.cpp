@@ -492,8 +492,8 @@ struct VbamLinkBroker {
     std::atomic<uint16_t> cachedSiocntAtomic[2]{{0}, {0}};
     std::atomic<int> queueSizeAtomic[2]{{0}, {0}};
     std::atomic<uint64_t> postDelivTicksAtomic[2]{{0}, {0}};
+    std::atomic<uint64_t> postDelivXferAtomic[2]{{0}, {0}};
     std::atomic<bool> postDelivWaiting[2]{{false}, {false}};
-    int updateTickAccum[2] = {0, 0};
     std::mutex frameBarrierMutex;
     std::condition_variable frameBarrierCv;
     uint64_t frameDone[2] = {0, 0};
@@ -561,10 +561,6 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
         if (g_rt.slots[id].vbam.linkSetSiocnt_) {
             g_rt.slots[id].vbam.linkSetSiocnt_(pinned);
         }
-        if (nowMulti && g_rt.slots[id].vbam.linkWriteIo_) {
-            const uint16_t busy = (starting || (pinned & 0x0080u)) ? 1u : 0u;
-            g_rt.slots[id].vbam.linkWriteIo_(0x134, id ? (busy ? 6u : 7u) : (busy ? 2u : 3u));
-        }
 
         if (starting) {
             m0 = myRegs[2];                     // Slot 0 SIOMLT_SEND (fresh on own thread)
@@ -580,8 +576,6 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
             g_vbamBroker.queue[0].push_back({true, 256, m0, m1, c0Out, irq0, xferNo});
             g_vbamBroker.queue[1].push_back({true, 1,   m0, m1, c1Out, irq1, xferNo});
             g_vbamBroker.postDelivTicks[1] = 0;
-            g_vbamBroker.postDelivTicksAtomic[1].store(0, std::memory_order_release);
-            g_vbamBroker.postDelivWaiting[1].store(true, std::memory_order_release);
 
             if (g_vbamBroker.queue[1].size() > 64) {
                 g_vbamBroker.queue[1].pop_front();
@@ -627,6 +621,7 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
         g_vbamBroker.cv.wait_until(lock, deadline, [xferNo]() {
             return !g_vbamBroker.active ||
                    (g_vbamBroker.deliveredCount[1] >= xferNo &&
+                    g_vbamBroker.postDelivXferAtomic[1].load(std::memory_order_acquire) >= xferNo &&
                     g_vbamBroker.postDelivTicksAtomic[1].load(std::memory_order_acquire) >= 4096);
         });
     }
@@ -647,6 +642,14 @@ static void vbamLinkOnUpdate(int slotId, int ticks) {
     const int id = (slotId == 1) ? 1 : 0;
     const int stepTicks = (ticks > 0) ? ticks : 1;
 
+    // Always refresh this slot's own SIOCNT/SIOMLT_SEND lock-free (zero mutex contention, exact 0258 freshness).
+    if (g_rt.slots[id].vbam.linkReadIo_) {
+        const uint16_t sc = g_rt.slots[id].vbam.linkReadIo_(0x128);
+        const uint16_t snd = g_rt.slots[id].vbam.linkReadIo_(0x12A);
+        g_vbamBroker.cachedSiocntAtomic[id].store(sc, std::memory_order_release);
+        g_vbamBroker.cachedSendAtomic[id].store(snd, std::memory_order_release);
+    }
+
     // Lock-free fast path: when this slot has no queued transfer, DO NOT acquire
     // the global mutex on every LinkUpdate() call (keeps 60fps with zero lock contention).
     if (g_vbamBroker.queueSizeAtomic[id].load(std::memory_order_acquire) == 0) {
@@ -655,34 +658,15 @@ static void vbamLinkOnUpdate(int slotId, int ticks) {
                 static_cast<uint64_t>(stepTicks), std::memory_order_relaxed) + static_cast<uint64_t>(stepTicks);
             if (pt >= 4096) {
                 g_vbamBroker.postDelivWaiting[1].store(false, std::memory_order_release);
-                if (g_rt.slots[1].vbam.linkReadIo_) {
-                    const uint16_t sc = g_rt.slots[1].vbam.linkReadIo_(0x128);
-                    const uint16_t snd = g_rt.slots[1].vbam.linkReadIo_(0x12A);
-                    g_vbamBroker.cachedSiocntAtomic[1].store(sc, std::memory_order_release);
-                    g_vbamBroker.cachedSendAtomic[1].store(snd, std::memory_order_release);
-                }
                 {
                     std::lock_guard<std::mutex> lock(g_vbamBroker.mutex);
                     g_vbamBroker.postDelivTicks[1] = pt;
                     g_vbamBroker.cv.notify_all();
                 }
             }
-            return;
-        }
-        g_vbamBroker.updateTickAccum[id] += stepTicks;
-        if (g_vbamBroker.updateTickAccum[id] >= 2048) {
-            g_vbamBroker.updateTickAccum[id] = 0;
-            if (g_rt.slots[id].vbam.linkReadIo_) {
-                const uint16_t sc = g_rt.slots[id].vbam.linkReadIo_(0x128);
-                const uint16_t snd = g_rt.slots[id].vbam.linkReadIo_(0x12A);
-                g_vbamBroker.cachedSiocntAtomic[id].store(sc, std::memory_order_release);
-                g_vbamBroker.cachedSendAtomic[id].store(snd, std::memory_order_release);
-            }
         }
         return;
     }
-
-    g_vbamBroker.updateTickAccum[id] = 0;
     uint16_t myRegs[10] = {0};
     if (g_rt.slots[id].vbam.linkGetRegs_) {
         g_rt.slots[id].vbam.linkGetRegs_(myRegs);
@@ -711,6 +695,7 @@ static void vbamLinkOnUpdate(int slotId, int ticks) {
                 g_vbamBroker.deliveredCount[id]++;
                 g_vbamBroker.postDelivTicks[id] = 0;
                 g_vbamBroker.postDelivTicksAtomic[id].store(0, std::memory_order_release);
+                g_vbamBroker.postDelivXferAtomic[id].store(deliver.xferNo, std::memory_order_release);
                 if (id == 1) {
                     g_vbamBroker.postDelivWaiting[1].store(true, std::memory_order_release);
                 }
@@ -719,10 +704,6 @@ static void vbamLinkOnUpdate(int slotId, int ticks) {
     }
 
     if (shouldDeliver && g_rt.slots[id].vbam.linkSetMulti_) {
-        // Restore SC/SI high after transfer completion (matches upstream gbaLink.cpp: 7 slave / 3 master).
-        if (g_rt.slots[id].vbam.linkWriteIo_) {
-            g_rt.slots[id].vbam.linkWriteIo_(0x134, id ? 7u : 3u);
-        }
         g_rt.slots[id].vbam.linkSetMulti_(
             deliver.m0, deliver.m1, 0xFFFFu, 0xFFFFu, deliver.siocntOut, deliver.raiseIrq);
         if (deliver.xferNo <= 12 || (deliver.xferNo % 200 == 0)) {
@@ -758,9 +739,10 @@ static void attachVbamLinkBridge() {
     g_vbamBroker.queueSizeAtomic[1].store(0, std::memory_order_relaxed);
     g_vbamBroker.postDelivTicksAtomic[0].store(0, std::memory_order_relaxed);
     g_vbamBroker.postDelivTicksAtomic[1].store(0, std::memory_order_relaxed);
+    g_vbamBroker.postDelivXferAtomic[0].store(0, std::memory_order_relaxed);
+    g_vbamBroker.postDelivXferAtomic[1].store(0, std::memory_order_relaxed);
     g_vbamBroker.postDelivWaiting[0].store(false, std::memory_order_relaxed);
     g_vbamBroker.postDelivWaiting[1].store(false, std::memory_order_relaxed);
-    g_vbamBroker.updateTickAccum[0] = g_vbamBroker.updateTickAccum[1] = 0;
     {
         std::lock_guard<std::mutex> flock(g_vbamBroker.frameBarrierMutex);
         g_vbamBroker.frameDone[0] = g_vbamBroker.frameDone[1] = 0;
