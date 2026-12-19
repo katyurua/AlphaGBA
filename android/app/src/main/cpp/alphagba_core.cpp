@@ -412,6 +412,16 @@ void resolveCoreBackend(bool isDual) {
 }
 
 
+struct VbamPendingXfer {
+    bool active = false;
+    int ticksLeft = 0;
+    uint16_t m0 = 0xFFFF;
+    uint16_t m1 = 0xFFFF;
+    uint16_t siocntOut = 0;
+    int raiseIrq = 0;
+    uint64_t xferNo = 0;
+};
+
 struct VbamLinkBroker {
     std::mutex mutex;
     bool active = false;
@@ -419,8 +429,14 @@ struct VbamLinkBroker {
     uint16_t lastSiocnt[2] = {0, 0};
     uint16_t lastRcnt[2] = {0x8000, 0x8000};
     uint16_t lastSend[2] = {0xFFFF, 0xFFFF};
+    uint16_t lastLoggedM0 = 0xFFFF;
+    uint16_t lastLoggedM1 = 0xFFFF;
+    int lastLoggedIrq0 = -1;
+    int lastLoggedIrq1 = -1;
     uint64_t xferCount = 0;
+    uint64_t deliveredCount[2] = {0, 0};
     uint64_t cntWrites[2] = {0, 0};
+    VbamPendingXfer pending[2];
 };
 VbamLinkBroker g_vbamBroker;
 
@@ -444,7 +460,7 @@ static bool vbamIsMultiMode(uint16_t siocnt, uint16_t rcnt) {
 
 static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
     const int id = (slotId == 1) ? 1 : 0;
-    bool doXfer = false;
+    bool logXfer = false;
     uint16_t m0 = 0xFFFF, m1 = 0xFFFF;
     uint16_t c0Out = 0, c1Out = 0;
     int irq0 = 0, irq1 = 0;
@@ -464,15 +480,17 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
                  id, nowMulti ? "ENTER" : "EXIT", both ? 1 : 0, value, g_vbamBroker.lastRcnt[id]);
         }
 
-        const uint16_t pinned = vbamPinMultiBits(id, value, both);
+        const bool starting = (id == 0 && nowMulti && both && (value & 0x0080u));
+        const uint16_t pinned = vbamPinMultiBits(
+            id, starting ? value : static_cast<uint16_t>(value & ~0x0080u), both);
         g_vbamBroker.lastSiocnt[id] = pinned;
 
         if (g_rt.slots[id].vbam.linkSetSiocnt_) {
             g_rt.slots[id].vbam.linkSetSiocnt_(pinned);
         }
 
-        // Master (slot 0) initiating SIO_MULTI transfer (Start bit 0x0080)
-        if (id == 0 && nowMulti && both && (value & 0x0080u)) {
+        // Queue transfer for delivery on each slot's own LinkUpdate() tick.
+        if (starting) {
             uint16_t r0[10] = {0}, r1[10] = {0};
             if (g_rt.slots[0].vbam.linkGetRegs_) g_rt.slots[0].vbam.linkGetRegs_(r0);
             if (g_rt.slots[1].vbam.linkGetRegs_) g_rt.slots[1].vbam.linkGetRegs_(r1);
@@ -484,24 +502,32 @@ static void vbamLinkOnSiocntWrite(int slotId, uint16_t value) {
             c1Out = vbamPinMultiBits(1, static_cast<uint16_t>(r1[0] & ~0x0080u), true);
             irq0 = (c0Out & 0x4000u) ? 1 : 0;
             irq1 = (c1Out & 0x4000u) ? 1 : 0;
-            g_vbamBroker.lastSiocnt[0] = c0Out;
-            g_vbamBroker.lastSiocnt[1] = c1Out;
             xferNo = ++g_vbamBroker.xferCount;
-            doXfer = true;
+
+            // Keep ~1024 CPU cycles (~60us) transfer time before completing in LinkUpdate.
+            g_vbamBroker.pending[0] = {true, 1024, m0, m1, c0Out, irq0, xferNo};
+            g_vbamBroker.pending[1] = {true, 1024, m0, m1, c1Out, irq1, xferNo};
+
+            if (xferNo <= 30 ||
+                (xferNo % 200 == 0) ||
+                m0 != g_vbamBroker.lastLoggedM0 ||
+                m1 != g_vbamBroker.lastLoggedM1 ||
+                irq0 != g_vbamBroker.lastLoggedIrq0 ||
+                irq1 != g_vbamBroker.lastLoggedIrq1) {
+                g_vbamBroker.lastLoggedM0 = m0;
+                g_vbamBroker.lastLoggedM1 = m1;
+                g_vbamBroker.lastLoggedIrq0 = irq0;
+                g_vbamBroker.lastLoggedIrq1 = irq1;
+                logXfer = true;
+            }
         }
     }
 
-    if (doXfer) {
-        if (g_rt.slots[0].vbam.linkSetMulti_) {
-            g_rt.slots[0].vbam.linkSetMulti_(m0, m1, 0xFFFFu, 0xFFFFu, c0Out, irq0);
-        }
-        if (g_rt.slots[1].vbam.linkSetMulti_) {
-            g_rt.slots[1].vbam.linkSetMulti_(m0, m1, 0xFFFFu, 0xFFFFu, c1Out, irq1);
-        }
-        if (xferNo <= 25 || (xferNo % 500 == 0)) {
-            LOGI("[VBA-M Broker] xfer#%llu P1=0x%04X P2=0x%04X siocnt=[0x%04X,0x%04X] irq=[%d,%d]",
-                 static_cast<unsigned long long>(xferNo), m0, m1, c0Out, c1Out, irq0, irq1);
-        }
+    if (logXfer) {
+        LOGI("[VBA-M Broker] qXfer#%llu P1=0x%04X P2=0x%04X siocnt=[0x%04X,0x%04X] irq=[%d,%d] f=[%llu,%llu]",
+             static_cast<unsigned long long>(xferNo), m0, m1, c0Out, c1Out, irq0, irq1,
+             static_cast<unsigned long long>(g_rt.slots[0].frameCounter.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_rt.slots[1].frameCounter.load(std::memory_order_relaxed)));
     }
 }
 
@@ -516,16 +542,51 @@ static void vbamLinkOnRcntWrite(int slotId, uint16_t value) {
     }
 }
 
-static void vbamLinkOnUpdate(int /*slotId*/, int /*ticks*/) {
-    // Transfers complete synchronously when Master initiates Start bit.
+static void vbamLinkOnUpdate(int slotId, int ticks) {
+    const int id = (slotId == 1) ? 1 : 0;
+    VbamPendingXfer deliver;
+    bool shouldDeliver = false;
+    {
+        std::lock_guard<std::mutex> lock(g_vbamBroker.mutex);
+        if (!g_vbamBroker.active) return;
+        VbamPendingXfer& p = g_vbamBroker.pending[id];
+        if (p.active) {
+            p.ticksLeft -= (ticks > 0 ? ticks : 1);
+            if (p.ticksLeft <= 0) {
+                deliver = p;
+                p.active = false;
+                shouldDeliver = true;
+                g_vbamBroker.lastSiocnt[id] = deliver.siocntOut;
+                g_vbamBroker.deliveredCount[id]++;
+            }
+        }
+    }
+    if (shouldDeliver && g_rt.slots[id].vbam.linkSetMulti_) {
+        g_rt.slots[id].vbam.linkSetMulti_(
+            deliver.m0, deliver.m1, 0xFFFFu, 0xFFFFu, deliver.siocntOut, deliver.raiseIrq);
+        if (deliver.xferNo <= 10 || (deliver.xferNo % 200 == 0)) {
+            uint16_t rb[10] = {0};
+            if (g_rt.slots[id].vbam.linkGetRegs_) g_rt.slots[id].vbam.linkGetRegs_(rb);
+            LOGI("[VBA-M Broker] deliv slot=%d #%llu M=[0x%04X,0x%04X] SC=0x%04X IF=0x%04X IE=0x%04X irq=%d",
+                 id, static_cast<unsigned long long>(deliver.xferNo),
+                 rb[3], rb[4], rb[0], rb[8], rb[7], deliver.raiseIrq);
+        }
+    }
 }
 
 static void attachVbamLinkBridge() {
     std::lock_guard<std::mutex> lock(g_vbamBroker.mutex);
     g_vbamBroker.active = false;
     g_vbamBroker.inMulti[0] = g_vbamBroker.inMulti[1] = false;
+    g_vbamBroker.lastLoggedM0 = 0xFFFF;
+    g_vbamBroker.lastLoggedM1 = 0xFFFF;
+    g_vbamBroker.lastLoggedIrq0 = -1;
+    g_vbamBroker.lastLoggedIrq1 = -1;
     g_vbamBroker.xferCount = 0;
+    g_vbamBroker.deliveredCount[0] = g_vbamBroker.deliveredCount[1] = 0;
     g_vbamBroker.cntWrites[0] = g_vbamBroker.cntWrites[1] = 0;
+    g_vbamBroker.pending[0] = VbamPendingXfer{};
+    g_vbamBroker.pending[1] = VbamPendingXfer{};
 
     if (!g_rt.slots[0].useVbam || !g_rt.slots[1].useVbam) return;
     if (!g_rt.slots[0].vbam.hasLinkBridge() || !g_rt.slots[1].vbam.hasLinkBridge()) {
@@ -2145,8 +2206,11 @@ void emulationLoop(CoreSlot* slot) {
          g_rt.frameskipMode.load(std::memory_order_relaxed),
          g_lockstep.active ? 1 : 0);
     while (slot->running.load(std::memory_order_acquire)) {
-        // 单线程周期交错模式：GBA 双屏联机激活时，由 Slot 0 线程统一驱动双核按周期交错执行，Slot 1 线程休眠避让
-        if (slot->index == 1 && g_lockstep.active && g_lockstep.isGba &&
+        // 单线程周期交错模式：GBA 双屏联机激活时（mGBA 或 VBA-M），由 Slot 0 线程统一驱动双核，Slot 1 线程休眠避让
+        const bool dualVbamMasterDriven =
+            g_vbamBroker.active && g_rt.slots[0].useVbam && g_rt.slots[1].useVbam;
+        if (slot->index == 1 &&
+            ((g_lockstep.active && g_lockstep.isGba) || dualVbamMasterDriven) &&
             g_rt.slots[0].running.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
             nextFrameTime = clock::now();
@@ -2198,20 +2262,51 @@ void emulationLoop(CoreSlot* slot) {
                 s1->frameCounter.fetch_add(1, std::memory_order_relaxed);
             }
         } else if (slot->useVbam) {
-            std::lock_guard<std::mutex> lock(slot->coreMutex);
-            if (!slot->vbam.isGameLoaded()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(8));
-                continue;
-            }
-            for (int s = 0; s < steps; ++s) {
-                if (!slot->running.load(std::memory_order_acquire) ||
-                    slot->paused.load(std::memory_order_acquire)) {
-                    break;
+            const bool dualVbamPaired =
+                (slot->index == 0) &&
+                g_vbamBroker.active &&
+                g_rt.slots[1].useVbam &&
+                g_rt.slots[1].running.load(std::memory_order_acquire) &&
+                !g_rt.slots[1].paused.load(std::memory_order_acquire);
+            if (dualVbamPaired) {
+                CoreSlot* s1 = &g_rt.slots[1];
+                std::lock_guard<std::mutex> lock0(slot->coreMutex);
+                std::lock_guard<std::mutex> lock1(s1->coreMutex);
+                if (!slot->vbam.isGameLoaded() || !s1->vbam.isGameLoaded()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                    continue;
                 }
-                runSingleVbamStepWindowed(slot, s == steps - 1, postedFrames, windowLockFailCount, steps);
-                ++emulatedFramesInWindow;
-                ++totalFrames;
-                slot->frameCounter.fetch_add(1, std::memory_order_relaxed);
+                for (int s = 0; s < steps; ++s) {
+                    if (!slot->running.load(std::memory_order_acquire) ||
+                        slot->paused.load(std::memory_order_acquire) ||
+                        !s1->running.load(std::memory_order_acquire) ||
+                        s1->paused.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    const bool draw = (s == steps - 1);
+                    runSingleVbamStepWindowed(slot, draw, postedFrames, windowLockFailCount, steps);
+                    runSingleVbamStepWindowed(s1, draw, postedFrames1, windowLockFailCount1, steps);
+                    ++emulatedFramesInWindow;
+                    ++totalFrames;
+                    slot->frameCounter.fetch_add(1, std::memory_order_relaxed);
+                    s1->frameCounter.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                std::lock_guard<std::mutex> lock(slot->coreMutex);
+                if (!slot->vbam.isGameLoaded()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                    continue;
+                }
+                for (int s = 0; s < steps; ++s) {
+                    if (!slot->running.load(std::memory_order_acquire) ||
+                        slot->paused.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    runSingleVbamStepWindowed(slot, s == steps - 1, postedFrames, windowLockFailCount, steps);
+                    ++emulatedFramesInWindow;
+                    ++totalFrames;
+                    slot->frameCounter.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         } else {
             std::lock_guard<std::mutex> lock(slot->coreMutex);
