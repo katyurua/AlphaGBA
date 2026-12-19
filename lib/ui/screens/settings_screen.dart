@@ -249,6 +249,53 @@ class SettingsScreen extends StatelessWidget {
                     settings.copyWith(allowOpposingDirections: v)),
               ),
               const Divider(height: 1),
+              _SectionHeader(title: l10n.sectionCore),
+              ListTile(
+                leading: const Icon(Icons.memory_rounded),
+                title: Text(l10n.singleCoreLabel),
+                trailing: DropdownButton<EmulatorCoreType>(
+                  value: settings.singleCore,
+                  underline: const SizedBox.shrink(),
+                  items: EmulatorCoreType.values
+                      .map((c) => DropdownMenuItem(
+                            value: c,
+                            child: Text(c.displayName),
+                          ))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) {
+                      _updateAndSync(settings.copyWith(singleCore: v));
+                    }
+                  },
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.cable_rounded),
+                title: Text(l10n.dualCoreLabel),
+                trailing: DropdownButton<EmulatorCoreType>(
+                  value: settings.dualCore,
+                  underline: const SizedBox.shrink(),
+                  items: EmulatorCoreType.values
+                      .map((c) => DropdownMenuItem(
+                            value: c,
+                            child: Text(c.displayName),
+                          ))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) {
+                      _updateAndSync(settings.copyWith(dualCore: v));
+                    }
+                  },
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Text(
+                  l10n.coreSwitchHint,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+              const Divider(height: 1),
               _SectionHeader(title: l10n.sectionVideo),
               SwitchListTile(
                 secondary: const Icon(Icons.bug_report_rounded),

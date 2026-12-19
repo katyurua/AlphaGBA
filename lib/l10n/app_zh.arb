@@ -247,5 +247,9 @@
   "lanStateError": "连接失败或已断开",
   "lanOnlyGbaHint": "提示：当前跨设备局域网联机仅支持 GBA 多机通信 (SIO_MULTI)。",
   "linkDebugOverlayTitle": "联机调试悬浮窗",
-  "linkDebugOverlayDesc": "在画面上显示可拖动的半透明调试层，实时查看各实例寄存器与中间层联机数据。"
+  "linkDebugOverlayDesc": "在画面上显示可拖动的半透明调试层，实时查看各实例寄存器与中间层联机数据。",
+  "sectionCore": "模拟器核心",
+  "singleCoreLabel": "单实例默认核心",
+  "dualCoreLabel": "双开联机默认核心",
+  "coreSwitchHint": "单实例默认使用 mGBA（精度与性能均衡）；双开联机默认使用 VBA-M（通过 libvbam_libretro.so 动态加载，未集成时自动回退至 mGBA）。"
 }

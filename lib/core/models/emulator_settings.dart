@@ -1,3 +1,13 @@
+enum EmulatorCoreType {
+  mgba,
+  vbam;
+
+  String get displayName => switch (this) {
+        EmulatorCoreType.mgba => 'mGBA',
+        EmulatorCoreType.vbam => 'VBA-M',
+      };
+}
+
 enum ControllerSkin {
   classicIndigo,
   glacier,
@@ -99,6 +109,8 @@ class EmulatorSettings {
   final bool autoSaveLoadState; // manual toggle, default false
   final bool experimentalDualScreen; // experimental dual-screen link mode
   final bool linkDebugOverlay; // show floating link-play debug overlay
+  final EmulatorCoreType singleCore; // default: mgba
+  final EmulatorCoreType dualCore; // default: vbam
 
   const EmulatorSettings({
     this.localeCode,
@@ -129,6 +141,8 @@ class EmulatorSettings {
     this.autoSaveLoadState = false,
     this.experimentalDualScreen = false,
     this.linkDebugOverlay = false,
+    this.singleCore = EmulatorCoreType.mgba,
+    this.dualCore = EmulatorCoreType.vbam,
   });
 
   ControlPlacement placementFor(String key) =>
@@ -164,6 +178,8 @@ class EmulatorSettings {
     bool? autoSaveLoadState,
     bool? experimentalDualScreen,
     bool? linkDebugOverlay,
+    EmulatorCoreType? singleCore,
+    EmulatorCoreType? dualCore,
   }) {
     return EmulatorSettings(
       localeCode: clearLocale ? null : (localeCode ?? this.localeCode),
@@ -198,6 +214,8 @@ class EmulatorSettings {
       experimentalDualScreen:
           experimentalDualScreen ?? this.experimentalDualScreen,
       linkDebugOverlay: linkDebugOverlay ?? this.linkDebugOverlay,
+      singleCore: singleCore ?? this.singleCore,
+      dualCore: dualCore ?? this.dualCore,
     );
   }
 
@@ -213,6 +231,8 @@ class EmulatorSettings {
         'gbModel': gbModel,
         'sgbBorders': sgbBorders,
         'crispPixelFilter': crispPixelFilter,
+        'singleCore': singleCore.name,
+        'dualCore': dualCore.name,
       };
 
   Map<String, dynamic> toJson() => {
@@ -244,6 +264,8 @@ class EmulatorSettings {
         'autoSaveLoadState': autoSaveLoadState,
         'experimentalDualScreen': experimentalDualScreen,
         'linkDebugOverlay': linkDebugOverlay,
+        'singleCore': singleCore.name,
+        'dualCore': dualCore.name,
       };
 
   factory EmulatorSettings.fromJson(Map<String, dynamic> json) {
@@ -299,6 +321,14 @@ class EmulatorSettings {
       experimentalDualScreen:
           json['experimentalDualScreen'] as bool? ?? false,
       linkDebugOverlay: json['linkDebugOverlay'] as bool? ?? false,
+      singleCore: EmulatorCoreType.values.firstWhere(
+        (e) => e.name == json['singleCore'],
+        orElse: () => EmulatorCoreType.mgba,
+      ),
+      dualCore: EmulatorCoreType.values.firstWhere(
+        (e) => e.name == json['dualCore'],
+        orElse: () => EmulatorCoreType.vbam,
+      ),
     );
   }
 }

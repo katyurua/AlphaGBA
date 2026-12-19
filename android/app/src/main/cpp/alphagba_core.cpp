@@ -48,6 +48,7 @@ extern "C" {
 
 #include "audio_ring_buffer.h"
 #include "lan_link.h"
+#include "vbam_host.h"
 
 #define LOG_TAG "AlphaGBA-Native"
 
@@ -312,6 +313,35 @@ struct EmulatorRuntime {
 };
 
 EmulatorRuntime g_rt;
+
+// Multi-core backend preference: single default = "mgba", dual default = "vbam".
+std::mutex g_corePrefMutex;
+std::string g_singleCorePref = "mgba";
+std::string g_dualCorePref = "vbam";
+std::string g_activeCoreName = "mgba";
+alphagba::VbamHost g_vbamHost;
+
+void resolveCoreBackend(bool isDual) {
+    std::string req;
+    {
+        std::lock_guard<std::mutex> lock(g_corePrefMutex);
+        req = isDual ? g_dualCorePref : g_singleCorePref;
+    }
+    if (req == "vbam") {
+        if (g_vbamHost.ensureLoaded()) {
+            std::lock_guard<std::mutex> lock(g_corePrefMutex);
+            g_activeCoreName = "vbam";
+            LOGI("Core backend ready: VBA-M (libvbam_libretro.so loaded)");
+            return;
+        } else {
+            LOGW("VBA-M requested (%s mode) but libvbam_libretro.so is not bundled: %s. Falling back to mGBA.",
+                 isDual ? "dual" : "single", g_vbamHost.lastError().c_str());
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_corePrefMutex);
+    g_activeCoreName = "mgba";
+}
+
 
 // 自适应虚拟联机中间人（LinkBroker）：
 // 两个 GBA 实例不直接互相访问或阻塞，各自通过独立的 GBASIODriver 与中间人通信；
@@ -1203,6 +1233,7 @@ bool attachLanLink(int role) {
 void attachDualLockstep() {
     detachLanLink();
     detachDualLockstep();
+    resolveCoreBackend(false);
     struct mCore* c0 = g_rt.slots[0].core;
     struct mCore* c1 = g_rt.slots[1].core;
     if (!c0 || !c1) return;
@@ -2211,6 +2242,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeStartDualLoop(JNIEnv* /*env*/, jobject /*thiz*/) {
     LOGI("nativeStartDualLoop called");
     stopLoopInternal();
+    resolveCoreBackend(true);
     attachDualLockstep();
     startAudioEngine();
     for (int i = 0; i < 2; ++i) {
@@ -2742,7 +2774,13 @@ Java_com_alphagba_emu_MainActivity_nativeGetLinkDebugInfo(
         mode = "DUAL_GB_LOCKSTEP";
     }
 
-    append("{\"mode\":\"%s\"", mode);
+    std::string reqCoreSnap, actCoreSnap;
+    {
+        std::lock_guard<std::mutex> lock(g_corePrefMutex);
+        reqCoreSnap = g_lockstep.active ? g_dualCorePref : g_singleCorePref;
+        actCoreSnap = g_activeCoreName;
+    }
+    append("{\"mode\":\"%s\",\"reqCore\":\"%s\",\"activeCore\":\"%s\",\"vbamReady\":%s", mode, reqCoreSnap.c_str(), actCoreSnap.c_str(), g_vbamHost.isLoaded() ? "true" : "false");
 
     // Middleman / Broker snapshot
     {
@@ -2852,5 +2890,45 @@ Java_com_alphagba_emu_MainActivity_nativeGetLinkDebugInfo(
     }
     append("]}");
     buf[sizeof(buf) - 1] = '\0';
+    return env->NewStringUTF(buf);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_alphagba_emu_MainActivity_nativeSetCorePreference(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring singleCoreJ,
+    jstring dualCoreJ) {
+    const char* sC = env->GetStringUTFChars(singleCoreJ, nullptr);
+    const char* dC = env->GetStringUTFChars(dualCoreJ, nullptr);
+    {
+        std::lock_guard<std::mutex> lock(g_corePrefMutex);
+        if (sC && sC[0] != '\0') g_singleCorePref = sC;
+        if (dC && dC[0] != '\0') g_dualCorePref = dC;
+    }
+    env->ReleaseStringUTFChars(singleCoreJ, sC);
+    env->ReleaseStringUTFChars(dualCoreJ, dC);
+    LOGI("Core preference updated: single=%s dual=%s",
+         g_singleCorePref.c_str(), g_dualCorePref.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_alphagba_emu_MainActivity_nativeGetActiveCoreInfo(
+    JNIEnv* env,
+    jobject /*thiz*/) {
+    std::string s, d, a;
+    {
+        std::lock_guard<std::mutex> lock(g_corePrefMutex);
+        s = g_singleCorePref;
+        d = g_dualCorePref;
+        a = g_activeCoreName;
+    }
+    const bool ready = g_vbamHost.ensureLoaded();
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "{\"single\":\"%s\",\"dual\":\"%s\",\"active\":\"%s\",\"vbamReady\":%s,\"vbamErr\":\"%s\"}",
+                  s.c_str(), d.c_str(), a.c_str(),
+                  ready ? "true" : "false",
+                  ready ? "" : "libvbam_libretro.so not bundled");
     return env->NewStringUTF(buf);
 }

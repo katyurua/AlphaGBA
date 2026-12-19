@@ -102,6 +102,8 @@ class MainActivity : FlutterActivity() {
     private external fun nativeLanStop()
     private external fun nativeLanGetStatus(): IntArray
     private external fun nativeGetLinkDebugInfo(): String
+    private external fun nativeSetCorePreference(singleCore: String, dualCore: String)
+    private external fun nativeGetActiveCoreInfo(): String
     private external fun nativeExtractArchive(archivePath: String, destDir: String): Array<String>
     private external fun nativeApplyCoreOptions(
         interframeBlending: Boolean,
@@ -362,6 +364,10 @@ class MainActivity : FlutterActivity() {
                     }
                     "getLogs" -> result.success(nativeGetLogs())
                     "applyCoreOptions" -> {
+                        nativeSetCorePreference(
+                            call.argument<String>("singleCore") ?: "mgba",
+                            call.argument<String>("dualCore") ?: "vbam"
+                        )
                         nativeApplyCoreOptions(
                             call.argument<Boolean>("interframeBlending") ?: false,
                             call.argument<Int>("frameskip") ?: 0,
@@ -408,6 +414,15 @@ class MainActivity : FlutterActivity() {
                             "rxCount" to (if (st.size >= 6) st[4] else 0),
                             "port" to (if (st.size >= 6) st[5] else 45678),
                         ))
+                    }
+                    "setCorePreference" -> {
+                        val single = call.argument<String>("singleCore") ?: "mgba"
+                        val dual = call.argument<String>("dualCore") ?: "vbam"
+                        nativeSetCorePreference(single, dual)
+                        result.success(null)
+                    }
+                    "getActiveCoreInfo" -> {
+                        result.success(nativeGetActiveCoreInfo())
                     }
                     "getLinkDebugInfo" -> {
                         result.success(nativeGetLinkDebugInfo())

@@ -247,5 +247,9 @@
   "lanStateError": "Connection failed or dropped",
   "lanOnlyGbaHint": "Note: Cross-device LAN link currently supports GBA SIO_MULTI mode.",
   "linkDebugOverlayTitle": "Link Debug Overlay",
-  "linkDebugOverlayDesc": "Show a draggable overlay displaying per-instance SIO registers and middleman link-play data."
+  "linkDebugOverlayDesc": "Show a draggable overlay displaying per-instance SIO registers and middleman link-play data.",
+  "sectionCore": "Emulator Core",
+  "singleCoreLabel": "Single-instance Core",
+  "dualCoreLabel": "Dual-screen Link Core",
+  "coreSwitchHint": "Single-instance defaults to mGBA; dual-screen defaults to VBA-M (dynamically loads libvbam_libretro.so and falls back to mGBA if not bundled)."
 }

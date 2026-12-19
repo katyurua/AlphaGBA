@@ -157,6 +157,10 @@ class _LinkDebugOverlayState extends State<LinkDebugOverlay> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
+                          _MonoText(
+                            'core: active=${_data['activeCore'] ?? 'mgba'} req=${_data['reqCore'] ?? 'mgba'} vbamSO=${_data['vbamReady'] ?? false}',
+                          ),
+                          const SizedBox(height: 4),
                           if (mode == 'LAN_GBA' || lan['active'] == true) ...[
                             const _SectionLabel('MIDDLE · LAN TRANSPORT', Colors.cyanAccent),
                             _MonoText(
