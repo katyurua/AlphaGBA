@@ -113,10 +113,13 @@ class _DualEmulatorScreenState extends State<DualEmulatorScreen>
           .invokeMethod<void>('setMuted', {'muted': settings.audioMuted});
       await NativeBridge.methodChannel
           .invokeMethod<void>('setVolume', {'volume': settings.audioVolume});
+      final dualOptions = Map<String, dynamic>.from(settings.toCoreOptionsMap());
+      dualOptions['frameskip'] = 0; // Dual link mode forces exact native frames (no frameskip).
       await NativeBridge.methodChannel.invokeMethod<void>(
-          'applyCoreOptions', settings.toCoreOptionsMap());
+          'applyCoreOptions', dualOptions);
+      _speed = 1.0;
       await NativeBridge.methodChannel
-          .invokeMethod<void>('setSpeedMultiplier', {'speed': _speed});
+          .invokeMethod<void>('setSpeedMultiplier', {'speed': 1.0});
 
       final topTex = await NativeBridge.methodChannel.invokeMethod<int>(
         'createSlotTexture',
@@ -234,13 +237,6 @@ class _DualEmulatorScreenState extends State<DualEmulatorScreen>
       await NativeBridge.methodChannel.invokeMethod<void>('pause');
     }
     setState(() => _paused = nextPaused);
-  }
-
-  Future<void> _cycleSpeed() async {
-    final next = _speed < 1.5 ? 2.0 : (_speed < 3.0 ? 4.0 : 1.0);
-    setState(() => _speed = next);
-    await NativeBridge.methodChannel
-        .invokeMethod<void>('setSpeedMultiplier', {'speed': next});
   }
 
   Future<void> _quickSaveActive() async {
@@ -444,17 +440,20 @@ class _DualEmulatorScreenState extends State<DualEmulatorScreen>
                         ),
                       ),
                       const Spacer(),
-                      TextButton(
-                        onPressed: _cycleSpeed,
-                        style: TextButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: Colors.white10,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.white24),
                         ),
-                        child: Text(
-                          'X${_speed.toInt()}',
-                          style: const TextStyle(
-                            color: Colors.amberAccent,
-                            fontWeight: FontWeight.w800,
+                        child: const Text(
+                          '1.0x',
+                          style: TextStyle(
+                            color: Colors.white70,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
                       ),

@@ -494,6 +494,7 @@ struct VbamLinkBroker {
     std::atomic<uint64_t> postDelivTicksAtomic[2]{{0}, {0}};
     std::atomic<uint64_t> postDelivXferAtomic[2]{{0}, {0}};
     std::atomic<bool> postDelivWaiting[2]{{false}, {false}};
+    int updateTickAccum[2] = {0, 0};
     std::mutex frameBarrierMutex;
     std::condition_variable frameBarrierCv;
     uint64_t frameDone[2] = {0, 0};
@@ -642,31 +643,41 @@ static void vbamLinkOnUpdate(int slotId, int ticks) {
     const int id = (slotId == 1) ? 1 : 0;
     const int stepTicks = (ticks > 0) ? ticks : 1;
 
-    // Always refresh this slot's own SIOCNT/SIOMLT_SEND lock-free (zero mutex contention, exact 0258 freshness).
-    if (g_rt.slots[id].vbam.linkReadIo_) {
-        const uint16_t sc = g_rt.slots[id].vbam.linkReadIo_(0x128);
-        const uint16_t snd = g_rt.slots[id].vbam.linkReadIo_(0x12A);
-        g_vbamBroker.cachedSiocntAtomic[id].store(sc, std::memory_order_release);
-        g_vbamBroker.cachedSendAtomic[id].store(snd, std::memory_order_release);
-    }
-
     // Lock-free fast path: when this slot has no queued transfer, DO NOT acquire
-    // the global mutex on every LinkUpdate() call (keeps 60fps with zero lock contention).
+    // the global mutex on every LinkUpdate() call (keeps full 59.7 FPS).
     if (g_vbamBroker.queueSizeAtomic[id].load(std::memory_order_acquire) == 0) {
         if (id == 1 && g_vbamBroker.postDelivWaiting[1].load(std::memory_order_acquire)) {
             const uint64_t pt = g_vbamBroker.postDelivTicksAtomic[1].fetch_add(
                 static_cast<uint64_t>(stepTicks), std::memory_order_relaxed) + static_cast<uint64_t>(stepTicks);
             if (pt >= 4096) {
                 g_vbamBroker.postDelivWaiting[1].store(false, std::memory_order_release);
+                if (g_rt.slots[1].vbam.linkReadIo_) {
+                    const uint16_t sc = g_rt.slots[1].vbam.linkReadIo_(0x128);
+                    const uint16_t snd = g_rt.slots[1].vbam.linkReadIo_(0x12A);
+                    g_vbamBroker.cachedSiocntAtomic[1].store(sc, std::memory_order_release);
+                    g_vbamBroker.cachedSendAtomic[1].store(snd, std::memory_order_release);
+                }
                 {
                     std::lock_guard<std::mutex> lock(g_vbamBroker.mutex);
                     g_vbamBroker.postDelivTicks[1] = pt;
                     g_vbamBroker.cv.notify_all();
                 }
             }
+            return;
+        }
+        g_vbamBroker.updateTickAccum[id] += stepTicks;
+        if (g_vbamBroker.updateTickAccum[id] >= 512) {
+            g_vbamBroker.updateTickAccum[id] = 0;
+            if (g_rt.slots[id].vbam.linkReadIo_) {
+                const uint16_t sc = g_rt.slots[id].vbam.linkReadIo_(0x128);
+                const uint16_t snd = g_rt.slots[id].vbam.linkReadIo_(0x12A);
+                g_vbamBroker.cachedSiocntAtomic[id].store(sc, std::memory_order_release);
+                g_vbamBroker.cachedSendAtomic[id].store(snd, std::memory_order_release);
+            }
         }
         return;
     }
+    g_vbamBroker.updateTickAccum[id] = 0;
     uint16_t myRegs[10] = {0};
     if (g_rt.slots[id].vbam.linkGetRegs_) {
         g_rt.slots[id].vbam.linkGetRegs_(myRegs);
@@ -743,6 +754,7 @@ static void attachVbamLinkBridge() {
     g_vbamBroker.postDelivXferAtomic[1].store(0, std::memory_order_relaxed);
     g_vbamBroker.postDelivWaiting[0].store(false, std::memory_order_relaxed);
     g_vbamBroker.postDelivWaiting[1].store(false, std::memory_order_relaxed);
+    g_vbamBroker.updateTickAccum[0] = g_vbamBroker.updateTickAccum[1] = 0;
     {
         std::lock_guard<std::mutex> flock(g_vbamBroker.frameBarrierMutex);
         g_vbamBroker.frameDone[0] = g_vbamBroker.frameDone[1] = 0;
@@ -2422,8 +2434,9 @@ void emulationLoop(CoreSlot* slot) {
             continue;
         }
 
-        const double speed = g_rt.speedMultiplier.load(std::memory_order_relaxed);
-        const int fsMode = g_rt.frameskipMode.load(std::memory_order_relaxed);
+        const bool isDualExact = g_lastLoadWasDual.load(std::memory_order_relaxed);
+        const double speed = isDualExact ? 1.0 : g_rt.speedMultiplier.load(std::memory_order_relaxed);
+        const int fsMode = isDualExact ? 0 : g_rt.frameskipMode.load(std::memory_order_relaxed);
         int steps = speed >= 1.5 ? static_cast<int>(std::round(speed)) : 1;
         if (steps == 1 && fsMode > 0) {
             steps = fsMode + 1;
@@ -2921,6 +2934,8 @@ Java_com_alphagba_emu_MainActivity_nativeLoadDualRoms(
     const std::string botSave = toStr(bottomSaveJ);
 
     g_lastLoadWasDual.store(true, std::memory_order_relaxed);
+    g_rt.speedMultiplier.store(1.0, std::memory_order_relaxed);
+    g_rt.frameskipMode.store(0, std::memory_order_relaxed);
     std::string req;
     {
         std::lock_guard<std::mutex> lock(g_corePrefMutex);
@@ -3057,7 +3072,8 @@ Java_com_alphagba_emu_MainActivity_nativeSetActiveSlot(JNIEnv* /*env*/, jobject 
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alphagba_emu_MainActivity_nativeSetSpeed(JNIEnv* /*env*/, jobject /*thiz*/, jdouble speed) {
-    g_rt.speedMultiplier.store(speed, std::memory_order_relaxed);
+    const double clamped = g_lastLoadWasDual.load(std::memory_order_relaxed) ? 1.0 : speed;
+    g_rt.speedMultiplier.store(clamped, std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -3279,7 +3295,7 @@ Java_com_alphagba_emu_MainActivity_nativeApplyCoreOptions(
         g_rt.muteDuringFastForward.store(g_rt.options.muteDuringFastForward, std::memory_order_relaxed);
         g_rt.activeSampleRate.store(audioSampleRate, std::memory_order_relaxed);
         g_rt.linearFilter.store(!g_rt.options.crispPixelFilter, std::memory_order_relaxed);
-        g_rt.frameskipMode.store(frameskip, std::memory_order_relaxed);
+        g_rt.frameskipMode.store(g_lastLoadWasDual.load(std::memory_order_relaxed) ? 0 : frameskip, std::memory_order_relaxed);
 
         for (int i = 0; i < 2; ++i) {
             if (g_rt.slots[i].core) {
