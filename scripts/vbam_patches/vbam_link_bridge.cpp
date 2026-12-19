@@ -18,9 +18,9 @@ using VbamLinkWriteFn = void (*)(int slotId, uint16_t value);
 using VbamLinkUpdateFn = void (*)(int slotId, int ticks);
 
 // Symbols expected by gb.cpp when compiled without -DNO_LINK.
-bool gba_joybus_active = false;
+// (gba_joybus_active is already defined in src/core/gba/gbaGlobals.cpp.)
 bool LinkFirstTime = true;
-bool EmuReseted = false;
+bool EmuReseted = true;
 
 namespace {
 LinkMode g_linkMode = LINK_DISCONNECTED;
